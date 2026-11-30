@@ -18,6 +18,7 @@ pub(crate) mod stream_chan;
 pub use client::ClientImpl;
 use inner::{MultiplexorActor, MuxInner, WsEvent};
 pub use server::ServerImpl;
+pub use inner::FlowControlBehavior;
 
 pub type ServerMux = Multiplexor<ServerImpl>;
 pub type ClientMux = Multiplexor<ClientImpl>;

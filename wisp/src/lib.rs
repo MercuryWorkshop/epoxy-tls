@@ -41,6 +41,9 @@ pub enum WispError {
 	/// The max stream count was reached.
 	#[error("Maximum stream count reached")]
 	MaxStreamCountReached,
+	/// The flow control credits were exceeded.
+	#[error("Flow control exceeded")]
+	FlowControlExceeded,
 
 	/// Failed to parse bytes as UTF-8.
 	#[error("Invalid UTF-8: {0}")]

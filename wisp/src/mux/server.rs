@@ -4,10 +4,11 @@ use futures::SinkExt;
 
 use crate::{
 	Role, WispError,
+	inner::StreamInfo,
 	packet::{CloseReason, ConnectPacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
 	timer::{NoTimer, Timer},
-	ws::{Payload, Transport, TransportExt},
+	ws::{Transport, TransportExt},
 };
 
 use super::{
@@ -38,18 +39,8 @@ impl MultiplexorActor for ServerActor {
 		self.stream_tx = None;
 	}
 
-	fn handle_data_packet(
-		&mut self,
-		id: u32,
-		pkt: Payload,
-		streams: &mut StreamMap,
-	) -> Result<(), WispError> {
-		if let Some(stream) = streams.get(&id)
-			&& stream.stream.try_send(pkt).is_ok()
-		{
-			stream.info.flow_sub(1);
-		}
-		Ok(())
+	fn handle_data_queued(&mut self, stream: &StreamInfo) {
+		stream.flow_sub(1);
 	}
 
 	fn handle_continue_packet(

@@ -8,7 +8,8 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-use futures::{SinkExt, StreamExt, channel::oneshot};
+use flume::TrySendError;
+use futures::{FutureExt, SinkExt, StreamExt, channel::oneshot};
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -37,6 +38,7 @@ enum PumpPending {
 		oneshot::Sender<Result<MuxStream, WispError>>,
 	),
 	Continue(Payload),
+	Close(Payload),
 	EndFut(Payload),
 }
 
@@ -54,6 +56,19 @@ pub(crate) type StreamMap = FxHashMap<u32, StreamMapValue>;
 pub(crate) struct StreamMapValue {
 	pub info: Arc<StreamInfo>,
 	pub stream: flume::Sender<Payload>,
+}
+
+/// What to do when a stream passes the hard limit of flow control credits
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum FlowControlBehavior {
+	/// Return an error from the mux task
+	Error,
+	/// Drop the overflowing packets
+	Drop,
+	/// Stop reading from the transport
+	Pause,
+	/// Close the offending stream
+	CloseStream(CloseReason),
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -149,16 +164,8 @@ pub(crate) trait MultiplexorActor: Send {
 		pkt: ConnectPacket,
 	) -> Result<(), WispError>;
 
-	fn handle_data_packet(
-		&mut self,
-		id: u32,
-		pkt: Payload,
-		streams: &mut StreamMap,
-	) -> Result<(), WispError> {
-		if let Some(stream) = streams.get(&id) {
-			let _ = stream.stream.try_send(pkt);
-		}
-		Ok(())
+	fn handle_data_queued(&mut self, stream: &StreamInfo) {
+		let _ = stream;
 	}
 
 	fn handle_continue_packet(
@@ -177,6 +184,7 @@ pub(crate) struct MuxInner<T: Transport, M: MultiplexorActor> {
 	downgrade: Option<Packet<'static>>,
 
 	transport: T,
+	rx_pending: Option<(u32, flume::r#async::SendFut<'static, Payload>)>,
 	tx_dirty: bool,
 	tx_buf: VecDeque<PumpPending>,
 	tx_flush: VecDeque<FlushPending>,
@@ -189,12 +197,15 @@ pub(crate) struct MuxInner<T: Transport, M: MultiplexorActor> {
 
 	extensions: Vec<AnyProtocolExtension>,
 	flow_stream_types: Box<[u8]>,
+	flow_enabled_behavior: FlowControlBehavior,
+	flow_disabled_behavior: FlowControlBehavior,
 
 	mux: M,
 
 	streams: StreamMap,
 	current_id: u32,
 	buffer_size: u32,
+	queue_buffer_size: usize,
 }
 
 impl<T: Transport, M: MultiplexorActor> Drop for MuxInner<T, M> {
@@ -235,6 +246,7 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 				downgrade,
 
 				transport,
+				rx_pending: None,
 				tx_dirty: false,
 				tx_buf: VecDeque::new(),
 				tx_flush: VecDeque::new(),
@@ -247,12 +259,15 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 
 				extensions,
 				flow_stream_types: flow_extensions,
+				flow_enabled_behavior: FlowControlBehavior::Pause,
+				flow_disabled_behavior: FlowControlBehavior::Drop,
 
 				mux,
 
 				streams: StreamMap::default(),
 				current_id: 0,
 				buffer_size,
+				queue_buffer_size: buffer_size as usize * 4,
 			},
 		}
 	}
@@ -274,8 +289,8 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 
 		self.stream_chan.close();
 
-		for stream in self.streams.drain() {
-			Self::close_stream(stream.1, CloseReason::Unknown);
+		for stream in self.streams.drain().collect::<Vec<_>>() {
+			self.close_stream(stream.1, CloseReason::Unknown);
 		}
 
 		let mut cx = Context::from_waker(Waker::noop());
@@ -372,6 +387,15 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 
 		let mut budget_exhausted = true;
 		for _ in 0..16 {
+			if let Some((_, fut)) = &mut self.rx_pending {
+				if fut.poll_unpin(cx).is_ready() {
+					self.rx_pending = None;
+				} else {
+					budget_exhausted = false; // flume will wake
+					break;
+				}
+			}
+
 			match self.transport.poll_next_unpin(cx).map(|x| {
 				x.map(|x| x.and_then(MaybeExtensionPacket::decode))
 					.transpose()
@@ -398,49 +422,62 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 			cx.waker().wake_by_ref();
 		}
 
-		while let Poll::Ready(()) = self.transport.poll_ready_unpin(cx)? {
-			if let Some(control_message) = self.tx_buf.pop_front() {
-				match control_message {
-					PumpPending::Connect(msg, stream, cb) => {
-						self.transport.start_send_unpin(msg)?;
-						self.tx_dirty = true;
-						let _ = cb.send(Ok(stream));
+		budget_exhausted = true;
+		for _ in 0..16 {
+			if let Poll::Ready(()) = self.transport.poll_ready_unpin(cx)? {
+				if let Some(control_message) = self.tx_buf.pop_front() {
+					match control_message {
+						PumpPending::Connect(msg, stream, cb) => {
+							self.transport.start_send_unpin(msg)?;
+							self.tx_dirty = true;
+							let _ = cb.send(Ok(stream));
+						}
+						PumpPending::Close(msg) | PumpPending::Continue(msg) => {
+							self.transport.start_send_unpin(msg)?;
+							self.tx_dirty = true;
+						}
+						PumpPending::EndFut(msg) => {
+							self.transport.start_send_unpin(msg)?;
+							self.tx_dirty = true;
+							return Poll::Ready(Ok(PumpEvent::Ended));
+						}
 					}
-					PumpPending::Continue(msg) => {
-						self.transport.start_send_unpin(msg)?;
-						self.tx_dirty = true;
-					}
-					PumpPending::EndFut(msg) => {
-						self.transport.start_send_unpin(msg)?;
-						self.tx_dirty = true;
-						return Poll::Ready(Ok(PumpEvent::Ended));
+				} else {
+					match self.stream_chan.poll_next_unpin(cx) {
+						Poll::Ready(Some(StreamChanEvent::Packet(id, _, packet))) => {
+							if self.streams.contains_key(&id) {
+								self.transport.start_send_unpin(packet)?;
+								self.tx_dirty = true;
+							}
+						}
+						Poll::Ready(Some(StreamChanEvent::Close(id, reason, cb))) => {
+							if let Some(stream) = self.streams.remove(&id) {
+								self.close_stream(stream, reason);
+								self.transport
+									.start_send_unpin(Packet::new_close(id, reason).encode())?;
+								self.tx_dirty = true;
+								self.tx_flush.push_back(FlushPending::Close(cb));
+							} else {
+								let _ = cb.send(Ok(()));
+							}
+						}
+						Poll::Ready(None) => return Poll::Ready(Ok(PumpEvent::Ended)),
+						Poll::Pending => {
+							budget_exhausted = false;
+							break;
+						}
 					}
 				}
 			} else {
-				match self.stream_chan.poll_next_unpin(cx) {
-					Poll::Ready(Some(StreamChanEvent::Packet(id, _, packet))) => {
-						if self.streams.contains_key(&id) {
-							self.transport.start_send_unpin(packet)?;
-							self.tx_dirty = true;
-						}
-					}
-					Poll::Ready(Some(StreamChanEvent::Close(id, reason, cb))) => {
-						if let Some(stream) = self.streams.remove(&id) {
-							Self::close_stream(stream, reason);
-							self.transport
-								.start_send_unpin(Packet::new_close(id, reason).encode())?;
-							self.tx_dirty = true;
-							self.tx_flush.push_back(FlushPending::Close(cb));
-						} else {
-							let _ = cb.send(Ok(()));
-						}
-					}
-					Poll::Ready(None) => return Poll::Ready(Ok(PumpEvent::Ended)),
-					Poll::Pending => break,
-				}
+				budget_exhausted = false;
+				break;
 			}
-			self.stream_chan.notify_sent();
 		}
+		if budget_exhausted {
+			// reschedule since we may have more to write
+			cx.waker().wake_by_ref();
+		}
+		self.stream_chan.notify_sent();
 
 		if self.tx_dirty
 			&& let Poll::Ready(()) = self.transport.poll_flush_unpin(cx)?
@@ -463,8 +500,7 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 
 	fn add_stream(&mut self, id: u32, ty: StreamType) -> MuxStream {
 		let flow = M::get_flow_control(ty, &self.flow_stream_types);
-		// just drop packets if they go too fast to avoid us buffering
-		let (data_tx, data_rx) = flume::bounded(self.buffer_size as usize);
+		let (data_tx, data_rx) = flume::bounded(self.queue_buffer_size);
 
 		let info = Arc::new(StreamInfo::new(id, flow, self.buffer_size));
 		let val = StreamMapValue {
@@ -481,28 +517,69 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 		)
 	}
 
-	fn close_stream(stream: StreamMapValue, reason: CloseReason) {
+	fn close_stream(&mut self, stream: StreamMapValue, reason: CloseReason) {
 		stream.info.set_reason(reason);
 		stream.info.flow_wake();
 		drop(stream.stream);
+		self.rx_pending.take_if(|x| x.0 == stream.info.id);
 	}
 
 	fn handle_packet(&mut self, packet: Packet<'static>) -> Result<bool, WispError> {
 		use PacketType as P;
 		match packet.packet_type {
 			P::Connect(connect) => {
-				let stream = self.add_stream(packet.stream_id, connect.stream_type);
-				self.mux.handle_connect_packet(stream, connect)?;
+				if !self.streams.contains_key(&packet.stream_id) {
+					let stream = self.add_stream(packet.stream_id, connect.stream_type);
+					self.mux.handle_connect_packet(stream, connect)?;
+				}
 				Ok(false)
 			}
 
 			P::Data(data) => {
-				self.mux.handle_data_packet(
-					packet.stream_id,
-					data.into_owned(),
-					&mut self.streams,
-				)?;
-				Ok(false)
+				if let Some(stream) = self.streams.get(&packet.stream_id) {
+					match stream.stream.try_send(data.into_owned()) {
+						Ok(()) => {
+							self.mux.handle_data_queued(&stream.info);
+							Ok(false)
+						}
+						Err(TrySendError::Disconnected(_)) => Ok(false),
+						Err(TrySendError::Full(data)) => {
+							let behavior = if stream.info.flow_status == FlowControl::Disabled {
+								self.flow_disabled_behavior
+							} else {
+								self.flow_enabled_behavior
+							};
+
+							match behavior {
+								FlowControlBehavior::Error => Err(WispError::FlowControlExceeded),
+								FlowControlBehavior::Drop => Ok(false),
+								FlowControlBehavior::Pause => {
+									self.rx_pending = Some((
+										stream.info.id,
+										stream.stream.clone().into_send_async(data),
+									));
+									self.mux.handle_data_queued(&stream.info);
+									Ok(false)
+								}
+								FlowControlBehavior::CloseStream(reason) => {
+									let Some(stream) = self.streams.remove(&packet.stream_id)
+									else {
+										unreachable!()
+									};
+
+									self.tx_buf.push_back(PumpPending::Close(
+										Packet::new_close(stream.info.id, reason).encode(),
+									));
+									self.close_stream(stream, reason);
+
+									Ok(false)
+								}
+							}
+						}
+					}
+				} else {
+					Ok(false)
+				}
 			}
 
 			P::Continue(cont) => {
@@ -517,7 +594,7 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 				}
 
 				if let Some(stream) = self.streams.remove(&packet.stream_id) {
-					Self::close_stream(stream, close.reason);
+					self.close_stream(stream, close.reason);
 				}
 
 				Ok(false)
