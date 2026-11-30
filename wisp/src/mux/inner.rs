@@ -21,7 +21,7 @@ use crate::{
 	},
 	stream::MuxStream,
 	waiters::Waiter,
-	ws::{Payload, TransportRead, TransportWrite},
+	ws::{Payload, Transport},
 };
 
 pub(crate) enum WsEvent {
@@ -173,11 +173,10 @@ pub(crate) trait MultiplexorActor: Send {
 	fn shutdown(&mut self) {}
 }
 
-pub(crate) struct MuxInner<R: TransportRead, W: TransportWrite, M: MultiplexorActor> {
+pub(crate) struct MuxInner<T: Transport, M: MultiplexorActor> {
 	downgrade: Option<Packet<'static>>,
 
-	rx: R,
-	tx: W,
+	transport: T,
 	tx_dirty: bool,
 	tx_buf: VecDeque<PumpPending>,
 	tx_flush: VecDeque<FlushPending>,
@@ -198,28 +197,27 @@ pub(crate) struct MuxInner<R: TransportRead, W: TransportWrite, M: MultiplexorAc
 	buffer_size: u32,
 }
 
-impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> Drop for MuxInner<R, W, M> {
+impl<T: Transport, M: MultiplexorActor> Drop for MuxInner<T, M> {
 	fn drop(&mut self) {
 		self.shutdown();
 	}
 }
 
-pub(crate) struct MuxInnerResult<R: TransportRead, W: TransportWrite, M: MultiplexorActor> {
-	pub mux: MuxInner<R, W, M>,
+pub(crate) struct MuxInnerResult<T: Transport, M: MultiplexorActor> {
+	pub mux: MuxInner<T, M>,
 	pub actor_tx: flume::Sender<WsEvent>,
 	pub closed: Arc<AtomicBool>,
 }
 
-impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> MuxInner<R, W, M> {
+impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 	#[expect(clippy::new_ret_no_self)]
 	pub fn new(
-		rx: R,
-		tx: W,
+		transport: T,
 		mux: M,
 		downgrade: Option<Packet<'static>>,
 		extensions: Vec<AnyProtocolExtension>,
 		buffer_size: u32,
-	) -> MuxInnerResult<R, W, M> {
+	) -> MuxInnerResult<T, M> {
 		let (actor_tx, actor_rx) = flume::unbounded();
 		let closed = Arc::new(AtomicBool::new(false));
 
@@ -236,8 +234,7 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> MuxInner<R, W, M>
 			mux: Self {
 				downgrade,
 
-				rx,
-				tx,
+				transport,
 				tx_dirty: false,
 				tx_buf: VecDeque::new(),
 				tx_flush: VecDeque::new(),
@@ -265,8 +262,8 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> MuxInner<R, W, M>
 
 		self.shutdown();
 
-		let _ = self.tx.flush().await;
-		let _ = self.tx.close().await;
+		let _ = self.transport.flush().await;
+		let _ = self.transport.close().await;
 
 		ret
 	}
@@ -316,7 +313,7 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> MuxInner<R, W, M>
 					for extension in &mut self.extensions {
 						if extension.get_supported_packets().contains(&ty) {
 							extension
-								.handle_packet(ty, stream_id, packet, &mut self.rx, &mut self.tx)
+								.handle_packet(ty, stream_id, packet, &mut self.transport)
 								.await?;
 							continue 'outer;
 						}
@@ -375,7 +372,7 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> MuxInner<R, W, M>
 
 		let mut budget_exhausted = true;
 		for _ in 0..16 {
-			match self.rx.poll_next_unpin(cx).map(|x| {
+			match self.transport.poll_next_unpin(cx).map(|x| {
 				x.map(|x| x.and_then(MaybeExtensionPacket::decode))
 					.transpose()
 			})? {
@@ -401,20 +398,20 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> MuxInner<R, W, M>
 			cx.waker().wake_by_ref();
 		}
 
-		while let Poll::Ready(()) = self.tx.poll_ready_unpin(cx)? {
+		while let Poll::Ready(()) = self.transport.poll_ready_unpin(cx)? {
 			if let Some(control_message) = self.tx_buf.pop_front() {
 				match control_message {
 					PumpPending::Connect(msg, stream, cb) => {
-						self.tx.start_send_unpin(msg)?;
+						self.transport.start_send_unpin(msg)?;
 						self.tx_dirty = true;
 						let _ = cb.send(Ok(stream));
 					}
 					PumpPending::Continue(msg) => {
-						self.tx.start_send_unpin(msg)?;
+						self.transport.start_send_unpin(msg)?;
 						self.tx_dirty = true;
 					}
 					PumpPending::EndFut(msg) => {
-						self.tx.start_send_unpin(msg)?;
+						self.transport.start_send_unpin(msg)?;
 						self.tx_dirty = true;
 						return Poll::Ready(Ok(PumpEvent::Ended));
 					}
@@ -423,14 +420,14 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> MuxInner<R, W, M>
 				match self.stream_chan.poll_next_unpin(cx) {
 					Poll::Ready(Some(StreamChanEvent::Packet(id, _, packet))) => {
 						if self.streams.contains_key(&id) {
-							self.tx.start_send_unpin(packet)?;
+							self.transport.start_send_unpin(packet)?;
 							self.tx_dirty = true;
 						}
 					}
 					Poll::Ready(Some(StreamChanEvent::Close(id, reason, cb))) => {
 						if let Some(stream) = self.streams.remove(&id) {
 							Self::close_stream(stream, reason);
-							self.tx
+							self.transport
 								.start_send_unpin(Packet::new_close(id, reason).encode())?;
 							self.tx_dirty = true;
 							self.tx_flush.push_back(FlushPending::Close(cb));
@@ -446,7 +443,7 @@ impl<R: TransportRead, W: TransportWrite, M: MultiplexorActor> MuxInner<R, W, M>
 		}
 
 		if self.tx_dirty
-			&& let Poll::Ready(()) = self.tx.poll_flush_unpin(cx)?
+			&& let Poll::Ready(()) = self.transport.poll_flush_unpin(cx)?
 		{
 			self.tx_dirty = false;
 			for item in self.tx_flush.drain(..) {

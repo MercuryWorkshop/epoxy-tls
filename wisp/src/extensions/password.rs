@@ -8,11 +8,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::{
-	packet::CloseReason,
-	ws::{TransportRead, TransportWrite},
-	Role, WispError,
-};
+use crate::{Role, WispError, packet::CloseReason, ws::Transport};
 
 use super::{AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder};
 
@@ -65,8 +61,7 @@ impl ProtocolExtension for PasswordProtocolExtension {
 
 	async fn handle_handshake(
 		&mut self,
-		_read: &mut dyn TransportRead,
-		_write: &mut dyn TransportWrite,
+		_transport: &mut dyn Transport,
 	) -> Result<Option<(CloseReason, WispError)>, WispError> {
 		match self {
 			Self::ServerAfterClientInfo { valid, .. } if !*valid => Ok(Some((

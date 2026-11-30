@@ -7,7 +7,7 @@ use crate::{
 	packet::{CloseReason, ConnectPacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
 	timer::{NoTimer, Timer},
-	ws::{Payload, TransportRead, TransportReadExt, TransportWrite},
+	ws::{Payload, Transport, TransportExt},
 };
 
 use super::{
@@ -78,10 +78,9 @@ pub struct ServerImpl {
 impl MultiplexorImpl for ServerImpl {
 	type Actor = ServerActor;
 
-	async fn handshake<R: TransportRead, W: TransportWrite>(
+	async fn handshake<T: Transport>(
 		&mut self,
-		rx: &mut R,
-		tx: &mut W,
+		transport: &mut T,
 		v2: Option<WispV2Handshake>,
 		required: Vec<u8>,
 	) -> Result<WispHandshakeResult, WispError> {
@@ -90,23 +89,29 @@ impl MultiplexorImpl for ServerImpl {
 			closure,
 		}) = v2
 		{
-			send_info_packet(tx, &mut builders, Role::Server).await?;
+			send_info_packet(transport, &mut builders, Role::Server).await?;
 
 			if let Some(closure) = closure {
 				(closure)(&mut builders).await?;
 			}
 
-			let packet =
-				MaybeInfoPacket::decode(rx.next_erroring().await?, &mut builders, Role::Server)?;
+			let packet = MaybeInfoPacket::decode(
+				transport.next_erroring().await?,
+				&mut builders,
+				Role::Server,
+			)?;
 
 			match packet {
 				MaybeInfoPacket::Info(info) => {
 					if let Some(missing) =
 						missing_required_extensions(Some(&info.extensions), required)
 					{
-						tx.send(Packet::new_close(0, CloseReason::ExtensionsIncompatible).encode())
+						transport
+							.send(
+								Packet::new_close(0, CloseReason::ExtensionsIncompatible).encode(),
+							)
 							.await?;
-						tx.close().await?;
+						transport.close().await?;
 
 						return Err(WispError::ExtensionsNotSupported(missing));
 					}
@@ -115,15 +120,18 @@ impl MultiplexorImpl for ServerImpl {
 						get_supported_extensions(info.extensions, &mut builders);
 
 					if let Some((close_reason, err)) =
-						handle_handshake(rx, tx, &mut supported_extensions).await?
+						handle_handshake(transport, &mut supported_extensions).await?
 					{
-						tx.send(Packet::new_close(0, close_reason).encode()).await?;
-						tx.close().await?;
+						transport
+							.send(Packet::new_close(0, close_reason).encode())
+							.await?;
+						transport.close().await?;
 
 						return Err(err);
 					}
 
-					tx.send(Packet::new_continue(0, self.buffer_size).encode())
+					transport
+						.send(Packet::new_continue(0, self.buffer_size).encode())
 						.await?;
 
 					// v2 client
@@ -156,7 +164,8 @@ impl MultiplexorImpl for ServerImpl {
 			}
 
 			// user asked for v1 server
-			tx.send(Packet::new_continue(0, self.buffer_size).encode())
+			transport
+				.send(Packet::new_continue(0, self.buffer_size).encode())
 				.await?;
 
 			Ok(WispHandshakeResult {
@@ -174,9 +183,8 @@ impl Multiplexor<ServerImpl> {
 	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
 	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
 	/// extensions you require to be supported in the `required_extensions` array.
-	pub async fn new<R: TransportRead, W: TransportWrite>(
-		rx: R,
-		tx: W,
+	pub async fn new<T: Transport>(
+		transport: T,
 		buffer_size: u32,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
@@ -191,7 +199,7 @@ impl Multiplexor<ServerImpl> {
 			stream_tx: Some(stream_tx),
 		};
 
-		Self::create::<R, W, NoTimer>(rx, tx, wisp_v2, required_extensions, None, mux, actor).await
+		Self::create::<T, NoTimer>(transport, wisp_v2, required_extensions, None, mux, actor).await
 	}
 
 	/// Create a new server-side multiplexor with a handshake timeout.
@@ -199,9 +207,8 @@ impl Multiplexor<ServerImpl> {
 	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
 	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
 	/// extensions you require to be supported in the `required_extensions` array.
-	pub async fn with_timeout<R: TransportRead, W: TransportWrite, T: Timer>(
-		rx: R,
-		tx: W,
+	pub async fn with_timeout<RW: Transport, T: Timer>(
+		transport: RW,
 		timer: T,
 		timeout: Duration,
 		buffer_size: u32,
@@ -219,8 +226,7 @@ impl Multiplexor<ServerImpl> {
 		};
 
 		Self::create(
-			rx,
-			tx,
+			transport,
 			wisp_v2,
 			required_extensions,
 			Some((timer, timeout)),

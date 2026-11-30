@@ -9,7 +9,7 @@ use crate::{
 	packet::{CloseReason, ConnectPacket, ContinuePacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
 	timer::{NoTimer, Timer},
-	ws::{TransportRead, TransportReadExt, TransportWrite},
+	ws::{Transport, TransportExt},
 };
 
 use super::{
@@ -60,10 +60,9 @@ pub struct ClientImpl;
 impl MultiplexorImpl for ClientImpl {
 	type Actor = ClientActor;
 
-	async fn handshake<R: TransportRead, W: TransportWrite>(
+	async fn handshake<T: Transport>(
 		&mut self,
-		rx: &mut R,
-		tx: &mut W,
+		transport: &mut T,
 		v2: Option<WispV2Handshake>,
 		required: Vec<u8>,
 	) -> Result<WispHandshakeResult, WispError> {
@@ -73,8 +72,11 @@ impl MultiplexorImpl for ClientImpl {
 		}) = v2
 		{
 			// user asked for v2 client
-			let packet =
-				MaybeInfoPacket::decode(rx.next_erroring().await?, &mut builders, Role::Client)?;
+			let packet = MaybeInfoPacket::decode(
+				transport.next_erroring().await?,
+				&mut builders,
+				Role::Client,
+			)?;
 
 			match packet {
 				MaybeInfoPacket::Info(info) => {
@@ -87,9 +89,12 @@ impl MultiplexorImpl for ClientImpl {
 					if let Some(missing) =
 						missing_required_extensions(Some(&info.extensions), required)
 					{
-						tx.send(Packet::new_close(0, CloseReason::ExtensionsIncompatible).encode())
+						transport
+							.send(
+								Packet::new_close(0, CloseReason::ExtensionsIncompatible).encode(),
+							)
 							.await?;
-						tx.close().await?;
+						transport.close().await?;
 
 						return Err(WispError::ExtensionsNotSupported(missing));
 					}
@@ -98,18 +103,21 @@ impl MultiplexorImpl for ClientImpl {
 						get_supported_extensions(info.extensions, &mut builders);
 
 					if let Some((close_reason, err)) =
-						handle_handshake(rx, tx, &mut supported_extensions).await?
+						handle_handshake(transport, &mut supported_extensions).await?
 					{
-						tx.send(Packet::new_close(0, close_reason).encode()).await?;
-						tx.close().await?;
+						transport
+							.send(Packet::new_close(0, close_reason).encode())
+							.await?;
+						transport.close().await?;
 
 						return Err(err);
 					}
 
-					send_info_packet(tx, &mut builders, Role::Client).await?;
+					send_info_packet(transport, &mut builders, Role::Client).await?;
 
-					let buffer_size =
-						validate_continue_packet(&Packet::decode(rx.next_erroring().await?)?)?;
+					let buffer_size = validate_continue_packet(&Packet::decode(
+						transport.next_erroring().await?,
+					)?)?;
 
 					Ok(WispHandshakeResult {
 						kind: WispHandshakeResultKind::V2 {
@@ -141,7 +149,7 @@ impl MultiplexorImpl for ClientImpl {
 
 			// user asked for a v1 client
 			let buffer_size =
-				validate_continue_packet(&Packet::decode(rx.next_erroring().await?)?)?;
+				validate_continue_packet(&Packet::decode(transport.next_erroring().await?)?)?;
 
 			Ok(WispHandshakeResult {
 				kind: WispHandshakeResultKind::V1 { packet: None },
@@ -158,15 +166,13 @@ impl Multiplexor<ClientImpl> {
 	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
 	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
 	/// extensions you require to be supported in the `required_extensions` array.
-	pub async fn new<R: TransportRead, W: TransportWrite>(
-		rx: R,
-		tx: W,
+	pub async fn new<T: Transport>(
+		transport: T,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
 	) -> Result<MuxResult<ClientImpl>, WispError> {
-		Self::create::<R, W, NoTimer>(
-			rx,
-			tx,
+		Self::create::<T, NoTimer>(
+			transport,
 			wisp_v2,
 			required_extensions,
 			None,
@@ -181,17 +187,15 @@ impl Multiplexor<ClientImpl> {
 	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
 	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
 	/// extensions you require to be supported in the `required_extensions` array.
-	pub async fn with_timeout<R: TransportRead, W: TransportWrite, T: Timer>(
-		rx: R,
-		tx: W,
+	pub async fn with_timeout<RW: Transport, T: Timer>(
+		transport: RW,
 		timer: T,
 		timeout: Duration,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
 	) -> Result<MuxResult<ClientImpl>, WispError> {
 		Self::create(
-			rx,
-			tx,
+			transport,
 			wisp_v2,
 			required_extensions,
 			Some((timer, timeout)),

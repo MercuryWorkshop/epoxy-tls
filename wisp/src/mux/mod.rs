@@ -28,7 +28,7 @@ use crate::{
 	inner::MuxInnerResult,
 	packet::{CloseReason, InfoPacket, Packet, PacketType},
 	timer::Timer,
-	ws::{TransportRead, TransportWrite},
+	ws::Transport,
 };
 
 struct WispHandshakeResult {
@@ -55,13 +55,12 @@ impl WispHandshakeResultKind {
 	}
 }
 
-async fn handle_handshake<R: TransportRead, W: TransportWrite>(
-	read: &mut R,
-	write: &mut W,
+async fn handle_handshake<T: Transport>(
+	transport: &mut T,
 	extensions: &mut [AnyProtocolExtension],
 ) -> Result<Option<(CloseReason, WispError)>, WispError> {
 	for extension in extensions {
-		if let Some(reason) = extension.handle_handshake(read, write).await? {
+		if let Some(reason) = extension.handle_handshake(transport).await? {
 			return Ok(Some(reason));
 		}
 	}
@@ -69,8 +68,8 @@ async fn handle_handshake<R: TransportRead, W: TransportWrite>(
 	Ok(None)
 }
 
-async fn send_info_packet<W: TransportWrite>(
-	tx: &mut W,
+async fn send_info_packet<T: Transport>(
+	transport: &mut T,
 	builders: &mut [AnyProtocolExtensionBuilder],
 	role: Role,
 ) -> Result<(), WispError> {
@@ -85,7 +84,7 @@ async fn send_info_packet<W: TransportWrite>(
 	}
 	.encode();
 
-	tx.send(packet).await
+	transport.send(packet).await
 }
 
 fn validate_continue_packet(packet: &Packet) -> Result<u32, WispError> {
@@ -125,10 +124,9 @@ fn missing_required_extensions(
 trait MultiplexorImpl {
 	type Actor: MultiplexorActor + 'static;
 
-	async fn handshake<R: TransportRead, W: TransportWrite>(
+	async fn handshake<T: Transport>(
 		&mut self,
-		rx: &mut R,
-		tx: &mut W,
+		transport: &mut T,
 		v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
 	) -> Result<WispHandshakeResult, WispError>;
@@ -147,9 +145,8 @@ pub struct Multiplexor<M: MultiplexorImpl> {
 
 #[expect(private_bounds)]
 impl<M: MultiplexorImpl> Multiplexor<M> {
-	async fn create<R, W, T>(
-		mut rx: R,
-		mut tx: W,
+	async fn create<RW, T>(
+		mut transport: RW,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
 		timer: Option<(T, Duration)>,
@@ -157,13 +154,12 @@ impl<M: MultiplexorImpl> Multiplexor<M> {
 		actor: M::Actor,
 	) -> Result<MuxResult<M>, WispError>
 	where
-		R: TransportRead,
-		W: TransportWrite,
+		RW: Transport,
 		T: Timer,
 	{
 		let handshake_result = if let Some((mut timer, duration)) = timer {
 			match select(
-				pin!(muxer.handshake(&mut rx, &mut tx, wisp_v2, required_extensions)),
+				pin!(muxer.handshake(&mut transport, wisp_v2, required_extensions)),
 				pin!(timer.sleep(duration)),
 			)
 			.await
@@ -173,7 +169,7 @@ impl<M: MultiplexorImpl> Multiplexor<M> {
 			}
 		} else {
 			muxer
-				.handshake(&mut rx, &mut tx, wisp_v2, required_extensions)
+				.handshake(&mut transport, wisp_v2, required_extensions)
 				.await?
 		};
 		let (extensions, extra_packet) = handshake_result.kind.into_parts();
@@ -183,8 +179,7 @@ impl<M: MultiplexorImpl> Multiplexor<M> {
 			actor_tx,
 			closed,
 		} = MuxInner::new(
-			rx,
-			tx,
+			transport,
 			actor,
 			extra_packet,
 			extensions.clone(),

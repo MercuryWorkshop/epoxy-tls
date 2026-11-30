@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
 
 use crate::{
-	packet::CloseReason,
-	ws::{PayloadMut, TransportRead, TransportWrite},
 	Role, WispError,
+	packet::CloseReason,
+	ws::{PayloadMut, Transport},
 };
 
 mod private {
@@ -114,10 +114,9 @@ pub trait ProtocolExtension: std::fmt::Debug + Sync + Send + 'static {
 	/// finishes. Rejections need both a close reason and an error to reject the connection future with.
 	async fn handle_handshake(
 		&mut self,
-		read: &mut dyn TransportRead,
-		write: &mut dyn TransportWrite,
+		transport: &mut dyn Transport,
 	) -> Result<Option<(CloseReason, WispError)>, WispError> {
-		let _ = (read, write);
+		let _ = transport;
 		Ok(None)
 	}
 
@@ -127,10 +126,9 @@ pub trait ProtocolExtension: std::fmt::Debug + Sync + Send + 'static {
 		packet_type: u8,
 		stream_id: u32,
 		packet: Bytes,
-		read: &mut dyn TransportRead,
-		write: &mut dyn TransportWrite,
+		transport: &mut dyn Transport,
 	) -> Result<(), WispError> {
-		let _ = (packet_type, stream_id, packet, read, write);
+		let _ = (packet_type, stream_id, packet, transport);
 		Ok(())
 	}
 

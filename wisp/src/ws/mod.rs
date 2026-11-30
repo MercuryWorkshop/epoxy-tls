@@ -5,8 +5,6 @@ use futures::{Sink, Stream, StreamExt};
 
 use crate::WispError;
 
-mod split;
-pub use split::*;
 mod unfold;
 pub use unfold::*;
 
@@ -59,25 +57,18 @@ impl Deref for PayloadRef<'_> {
 pub type Payload = Bytes;
 pub type PayloadMut = BytesMut;
 
-pub trait TransportRead:
-	Stream<Item = Result<Payload, WispError>> + Send + Unpin + 'static
+pub trait Transport:
+	Stream<Item = Result<Payload, WispError>>
+	+ Sink<Payload, Error = WispError>
+	+ Send
+	+ Unpin
+	+ 'static
 {
 }
-impl<S: Stream<Item = Result<Payload, WispError>> + Send + Unpin + 'static> TransportRead for S {}
 
-pub(crate) trait TransportReadExt: TransportRead {
+pub(crate) trait TransportExt: Transport {
 	async fn next_erroring(&mut self) -> Result<Payload, WispError> {
 		self.next().await.ok_or(WispError::WsImplSocketClosed)?
 	}
 }
-impl<S: TransportRead> TransportReadExt for S {}
-
-pub trait TransportWrite: Sink<Payload, Error = WispError> + Send + Unpin + 'static {}
-impl<S: Sink<Payload, Error = WispError> + Send + Unpin + 'static> TransportWrite for S {}
-
-pub trait TransportExt: TransportRead + TransportWrite + Sized {
-	fn split_fast(self) -> (WebSocketSplitRead<Self>, WebSocketSplitWrite<Self>) {
-		split::split(self)
-	}
-}
-impl<S: TransportRead + TransportWrite + Sized> TransportExt for S {}
+impl<S: Transport> TransportExt for S {}
