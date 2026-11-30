@@ -1,29 +1,33 @@
-use std::sync::Arc;
+use std::{
+	pin::Pin,
+	sync::Arc,
+	task::{Context, Poll},
+};
 
 use bytes::Bytes;
 use futures::{
-	Sink, Stream,
 	lock::{Mutex, OwnedMutexGuard},
+	Sink, SinkExt, Stream, StreamExt,
 };
 use js_sys::{Array, Function};
-use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
+use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use wisp_mux::{ClientMux, WispError, packet::StreamType};
+use wisp_mux::{packet::StreamType, ws::Transport, ClientMux, WispError};
 
 use crate::{
-	EpoxyError, EpoxyJsValErrorExt,
 	client::ws_protocol,
 	js_types::{JsWispV2ConnectionPrefs, WispExtensionList},
 	provider::{
 		service::{WasmProvider, WasmWispProvider},
-		wisp::extension::{JsWispV2Handshake, RefScope, extension_to_jsval, to_wisp_v2_handshake},
+		wisp::extension::{extension_to_jsval, to_wisp_v2_handshake, JsWispV2Handshake, RefScope},
 	},
 	send_wrapper::SendWrapper,
+	EpoxyError, EpoxyJsValErrorExt,
 };
 
 use super::{
-	ProviderServiceReq, ProviderUnencryptedStream,
 	service::{BoxProviderService, ProviderService},
+	ProviderServiceReq, ProviderUnencryptedStream,
 };
 
 pub mod builtin_extension;
@@ -37,6 +41,38 @@ pub struct WispProviderStream {
 	pub write: WispProviderWrite,
 }
 
+struct WispProviderTransport(WispProviderRead, WispProviderWrite);
+
+impl Stream for WispProviderTransport {
+	type Item = Result<Bytes, WispError>;
+
+	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		self.0.as_mut().poll_next_unpin(cx)
+	}
+}
+
+impl Sink<Bytes> for WispProviderTransport {
+	type Error = WispError;
+
+	fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		self.1.as_mut().poll_ready_unpin(cx)
+	}
+
+	fn start_send(mut self: Pin<&mut Self>, item: Bytes) -> Result<(), Self::Error> {
+		self.1.as_mut().start_send_unpin(item)
+	}
+
+	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		self.1.as_mut().poll_flush_unpin(cx)
+	}
+
+	fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		self.1.as_mut().poll_close_unpin(cx)
+	}
+}
+
+impl Transport for WispProviderTransport {}
+
 pub struct WispProviderReq {
 	pub server: String,
 	pub protocol: Option<String>,
@@ -45,7 +81,7 @@ pub struct WispProviderReq {
 struct WispProviderLocked {
 	generation: usize,
 	service: BoxProviderService<WispProviderReq, WispProviderStream, EpoxyError>,
-	mux: Option<ClientMux<WispProviderWrite>>,
+	mux: Option<ClientMux>,
 }
 
 type V2Func = Box<dyn Fn() -> Result<Option<JsWispV2Handshake>, EpoxyError>>;
@@ -117,7 +153,8 @@ impl WispProviderInner {
 			Some(x) => (Some(x.handshake), x.required),
 			None => (None, Vec::new()),
 		};
-		let (mux, fut) = ClientMux::new(stream.read, stream.write, v2, required).await?;
+		let transport = WispProviderTransport(stream.read, stream.write);
+		let (mux, fut) = ClientMux::new(transport, v2, required).await?;
 
 		guard.generation = guard.generation.wrapping_add(1);
 		let generation = guard.generation;

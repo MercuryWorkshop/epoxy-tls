@@ -1,19 +1,22 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{SinkExt, StreamExt};
+use futures::future::poll_fn;
 use js_sys::{Function, Uint8Array};
-use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
+use std::{pin::Pin, task::ready};
+use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use wisp_mux::{
-	Role, WispError, extensions::{AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder}, packet::CloseReason, ws::{Payload, TransportRead, TransportWrite}
+	extensions::{AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder},
+	packet::CloseReason,
+	ws::{Payload, Transport},
+	Role, WispError,
 };
 
 use crate::{
-	EpoxyError,
 	js_types::{
 		JsProtocolExtensionBuilderFromBytes, JsProtocolExtensionBuilderToExtension,
 		JsProtocolExtensionEncode, JsProtocolExtensionHandshake, JsProtocolExtensionPacket,
 	},
-	refstruct,
+	refstruct, EpoxyError,
 };
 
 use super::extension::RefScope;
@@ -23,20 +26,35 @@ extern "C" {
 	fn to_protocol_extension(val: JsValue) -> JsProtocolExtension;
 }
 
-refstruct!(dyn TransportRead, JsTransportRead);
+refstruct!(dyn Transport, JsTransportRead);
 #[wasm_bindgen]
 impl JsTransportRead {
 	pub async fn read(&mut self) -> Result<Option<Uint8Array>, EpoxyError> {
-		let x = self.inner()?.next().await.transpose()?;
+		let transport = self.inner_ptr()?;
+		let x = poll_fn(|cx| unsafe { Pin::new_unchecked(&mut *transport).poll_next(cx) })
+			.await
+			.transpose()?;
 		Ok(x.map(|x| Uint8Array::from(x.as_ref())))
 	}
 }
 
-refstruct!(dyn TransportWrite, JsTransportWrite);
+refstruct!(dyn Transport, JsTransportWrite);
 #[wasm_bindgen]
 impl JsTransportWrite {
 	pub async fn write(&mut self, bytes: Uint8Array) -> Result<(), EpoxyError> {
-		self.inner()?.send(Payload::from(bytes.to_vec())).await?;
+		let transport = self.inner_ptr()?;
+		let mut payload = Some(Payload::from(bytes.to_vec()));
+		poll_fn(|cx| {
+			let mut transport = unsafe { Pin::new_unchecked(&mut *transport) };
+			if payload.is_some() {
+				ready!(transport.as_mut().poll_ready(cx))?;
+				transport
+					.as_mut()
+					.start_send(payload.take().expect("payload is present"))?;
+			}
+			transport.poll_flush(cx)
+		})
+		.await?;
 
 		Ok(())
 	}
@@ -168,12 +186,12 @@ impl ProtocolExtension for JsProtocolExtension {
 	// TODO expose CloseCode, WispError path
 	async fn handle_handshake(
 		&mut self,
-		read: &mut dyn TransportRead,
-		write: &mut dyn TransportWrite,
+		transport: &mut dyn Transport,
 	) -> Result<Option<(CloseReason, WispError)>, WispError> {
 		let scope = RefScope::new();
-		let read: JsTransportRead = (read, scope.token()).into();
-		let write: JsTransportWrite = (write, scope.token()).into();
+		let transport = transport as *mut dyn Transport;
+		let read: JsTransportRead = (transport, scope.token()).into();
+		let write: JsTransportWrite = (transport, scope.token()).into();
 
 		self.handshake
 			.call2(&JsValue::NULL, &read.into(), &write.into())
@@ -184,13 +202,14 @@ impl ProtocolExtension for JsProtocolExtension {
 	async fn handle_packet(
 		&mut self,
 		packet_type: u8,
+		_packet_stream_id: u32,
 		packet: Bytes,
-		read: &mut dyn TransportRead,
-		write: &mut dyn TransportWrite,
+		transport: &mut dyn Transport,
 	) -> Result<(), WispError> {
 		let scope = RefScope::new();
-		let read: JsTransportRead = (read, scope.token()).into();
-		let write: JsTransportWrite = (write, scope.token()).into();
+		let transport = transport as *mut dyn Transport;
+		let read: JsTransportRead = (transport, scope.token()).into();
+		let write: JsTransportWrite = (transport, scope.token()).into();
 
 		self.packet
 			.call4(

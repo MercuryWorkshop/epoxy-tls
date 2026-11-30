@@ -16,7 +16,7 @@ use wisp_mux::{
 	},
 	packet::CloseReason,
 	stream::{MuxStreamAsyncRead, MuxStreamAsyncWrite},
-	ws::{TransportRead, TransportWrite},
+	ws::Transport,
 	WispError,
 };
 
@@ -52,8 +52,7 @@ impl ProtocolExtension for TWispServerProtocolExtension {
 
 	async fn handle_handshake(
 		&mut self,
-		_: &mut dyn TransportRead,
-		_: &mut dyn TransportWrite,
+		_: &mut dyn Transport,
 	) -> Result<Option<(CloseReason, WispError)>, WispError> {
 		Ok(None)
 	}
@@ -63,8 +62,7 @@ impl ProtocolExtension for TWispServerProtocolExtension {
 		packet_type: u8,
 		stream_id: u32,
 		mut packet: Bytes,
-		_: &mut dyn TransportRead,
-		_: &mut dyn TransportWrite,
+		_transport: &mut dyn Transport,
 	) -> Result<(), WispError> {
 		if packet_type == 0xF0 {
 			if packet.remaining() < 2 + 2 {

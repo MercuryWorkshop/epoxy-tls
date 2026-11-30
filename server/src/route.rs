@@ -2,7 +2,7 @@ use std::{fmt::Display, future::Future, io::Cursor};
 
 use anyhow::Context;
 use bytes::Bytes;
-use futures_util::future::Either;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http_body_util::Full;
 use hyper::{
 	body::Incoming, header::SEC_WEBSOCKET_PROTOCOL, server::conn::http1::Builder,
@@ -12,9 +12,7 @@ use hyper_util::rt::TokioIo;
 use log::{debug, error, trace};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 use tokio_websockets::Limits;
-use wisp_mux::ws::{
-	TokioWebsocketsTransport, TransportExt, WebSocketSplitRead, WebSocketSplitWrite,
-};
+use wisp_mux::ws::{Payload, TokioWebsocketsTransport, Transport};
 
 use crate::{
 	config::SocketTransport,
@@ -27,15 +25,142 @@ use crate::{
 	CONFIG,
 };
 
-pub type WispStreamRead = Either<
-	WebSocketSplitRead<TokioWebsocketsTransport<Chain<Cursor<Bytes>, ServerStream>>>,
-	MapErr<FramedRead<ServerStreamRead, LengthDelimitedCodec>>,
->;
-pub type WispWsStreamWrite =
-	WebSocketSplitWrite<TokioWebsocketsTransport<Chain<Cursor<Bytes>, ServerStream>>>;
-pub type WispStreamWrite =
-	Either<WispWsStreamWrite, MapErr<FramedWrite<ServerStreamWrite, LengthDelimitedCodec>>>;
-pub type WispResult = (WispStreamRead, WispStreamWrite);
+type WebSocketTransport = TokioWebsocketsTransport<Chain<Cursor<Bytes>, ServerStream>>;
+
+enum WispTransport {
+	WebSocket(WebSocketTransport),
+	LengthDelimited(LengthDelimitedTransport),
+}
+
+pub struct WispResult(WispTransport);
+
+impl WispResult {
+	fn websocket(transport: WebSocketTransport) -> Self {
+		Self(WispTransport::WebSocket(transport))
+	}
+
+	fn length_delimited(transport: LengthDelimitedTransport) -> Self {
+		Self(WispTransport::LengthDelimited(transport))
+	}
+}
+
+type LengthDelimitedRead = MapErr<FramedRead<ServerStreamRead, LengthDelimitedCodec>>;
+type LengthDelimitedWrite = MapErr<FramedWrite<ServerStreamWrite, LengthDelimitedCodec>>;
+
+struct LengthDelimitedTransport(LengthDelimitedRead, LengthDelimitedWrite);
+
+impl Stream for LengthDelimitedTransport {
+	type Item = Result<Payload, wisp_mux::WispError>;
+
+	fn poll_next(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Option<Self::Item>> {
+		self.0.poll_next_unpin(cx)
+	}
+}
+
+impl Sink<Payload> for LengthDelimitedTransport {
+	type Error = wisp_mux::WispError;
+
+	fn poll_ready(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Result<(), Self::Error>> {
+		self.1.poll_ready_unpin(cx)
+	}
+
+	fn start_send(mut self: std::pin::Pin<&mut Self>, item: Payload) -> Result<(), Self::Error> {
+		std::pin::Pin::new(&mut self.1).start_send(item)
+	}
+
+	fn poll_flush(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Result<(), Self::Error>> {
+		self.1.poll_flush_unpin(cx)
+	}
+
+	fn poll_close(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Result<(), Self::Error>> {
+		self.1.poll_close_unpin(cx)
+	}
+}
+
+impl Stream for WispResult {
+	type Item = Result<Payload, wisp_mux::WispError>;
+
+	fn poll_next(
+		self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Option<Self::Item>> {
+		match &mut self.get_mut().0 {
+			WispTransport::WebSocket(transport) => std::pin::Pin::new(transport).poll_next(cx),
+			WispTransport::LengthDelimited(transport) => {
+				std::pin::Pin::new(transport).poll_next(cx)
+			}
+		}
+	}
+}
+
+impl Sink<Payload> for WispResult {
+	type Error = wisp_mux::WispError;
+
+	fn poll_ready(
+		self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Result<(), Self::Error>> {
+		match &mut self.get_mut().0 {
+			WispTransport::WebSocket(transport) => {
+				Sink::<Payload>::poll_ready(std::pin::Pin::new(transport), cx)
+			}
+			WispTransport::LengthDelimited(transport) => {
+				std::pin::Pin::new(transport).poll_ready(cx)
+			}
+		}
+	}
+
+	fn start_send(self: std::pin::Pin<&mut Self>, item: Payload) -> Result<(), Self::Error> {
+		match &mut self.get_mut().0 {
+			WispTransport::WebSocket(transport) => std::pin::Pin::new(transport).start_send(item),
+			WispTransport::LengthDelimited(transport) => {
+				std::pin::Pin::new(transport).start_send(item)
+			}
+		}
+	}
+
+	fn poll_flush(
+		self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Result<(), Self::Error>> {
+		match &mut self.get_mut().0 {
+			WispTransport::WebSocket(transport) => {
+				Sink::<Payload>::poll_flush(std::pin::Pin::new(transport), cx)
+			}
+			WispTransport::LengthDelimited(transport) => {
+				std::pin::Pin::new(transport).poll_flush(cx)
+			}
+		}
+	}
+
+	fn poll_close(
+		self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Result<(), Self::Error>> {
+		match &mut self.get_mut().0 {
+			WispTransport::WebSocket(transport) => {
+				Sink::<Payload>::poll_close(std::pin::Pin::new(transport), cx)
+			}
+			WispTransport::LengthDelimited(transport) => {
+				std::pin::Pin::new(transport).poll_close(cx)
+			}
+		}
+	}
+}
+
+impl Transport for WispResult {}
 
 pub enum ServerRouteResult {
 	Wisp {
@@ -231,16 +356,14 @@ pub async fn route(
 												CONFIG.server.max_message_size,
 											)))
 											.serve(ws);
-										let (read, write) =
-											TokioWebsocketsTransport(ws).split_fast();
+										let transport =
+											WispResult::websocket(TokioWebsocketsTransport(ws));
 
 										let result = if is_wispnet {
-											ServerRouteResult::Wispnet {
-												stream: (Either::Left(read), Either::Left(write)),
-											}
+											ServerRouteResult::Wispnet { stream: transport }
 										} else {
 											ServerRouteResult::Wisp {
-												stream: (Either::Left(read), Either::Left(write)),
+												stream: transport,
 												has_ws_protocol,
 											}
 										};
@@ -282,10 +405,11 @@ pub async fn route(
 			let (read, write) = stream.split();
 			let read = MapErr(FramedRead::new(read, codec.clone()));
 			let write = MapErr(FramedWrite::new(write, codec));
+			let transport = WispResult::length_delimited(LengthDelimitedTransport(read, write));
 
 			(callback)(
 				ServerRouteResult::Wisp {
-					stream: (Either::Right(read), Either::Right(write)),
+					stream: transport,
 					has_ws_protocol: true,
 				},
 				None,

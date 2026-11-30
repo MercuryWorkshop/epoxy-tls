@@ -19,7 +19,7 @@ use wisp_mux::{
 	packet::{CloseReason, ConnectPacket},
 	stream::{MuxStream, MuxStreamRead, MuxStreamWrite},
 	timer::TokioTimer,
-	ws::{TransportRead, TransportWrite},
+	ws::Transport,
 	ClientMux, Role, WispError, WispV2Handshake,
 };
 
@@ -96,8 +96,7 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 
 	async fn handle_handshake(
 		&mut self,
-		_: &mut dyn TransportRead,
-		_: &mut dyn TransportWrite,
+		_: &mut dyn Transport,
 	) -> Result<Option<(CloseReason, WispError)>, WispError> {
 		Ok(None)
 	}
@@ -107,8 +106,7 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 		packet_type: u8,
 		_stream_id: u32,
 		_packet: Bytes,
-		_: &mut dyn TransportRead,
-		write: &mut dyn TransportWrite,
+		transport: &mut dyn Transport,
 	) -> Result<(), WispError> {
 		if packet_type == Self::ID {
 			let mut out = BytesMut::new();
@@ -123,7 +121,7 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 			}
 			drop(locked);
 
-			write.send(out.into()).await?;
+			transport.send(out.into()).await?;
 		}
 		Ok(())
 	}
@@ -203,7 +201,6 @@ pub async fn handle_stream(
 }
 
 pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
-	let (read, write) = stream;
 	let net_id = WISPNET_IDS.fetch_add(1, Ordering::SeqCst);
 
 	let extensions = vec![WispnetServerProtocolExtensionBuilder(net_id).into()];
@@ -212,8 +209,7 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 
 	let (mux, fut) = if let Some(timeout) = CONFIG.wisp.handshake_timeout {
 		Box::pin(ClientMux::with_timeout(
-			read,
-			write,
+			stream,
 			TokioTimer,
 			Duration::from_secs(timeout),
 			handshake,
@@ -221,7 +217,7 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 		))
 		.await
 	} else {
-		Box::pin(ClientMux::new(read, write, handshake, required)).await
+		Box::pin(ClientMux::new(stream, handshake, required)).await
 	}
 	.context("failed to create client multiplexor")?;
 

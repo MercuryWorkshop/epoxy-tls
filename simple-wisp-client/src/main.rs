@@ -34,7 +34,7 @@ use wisp_mux::{
 		AnyProtocolExtensionBuilder, ProtocolExtensionListExt,
 	},
 	packet::StreamType,
-	ws::{TokioWebsocketsTransport, TransportExt, TransportWrite},
+	ws::TokioWebsocketsTransport,
 	ClientMux, WispError, WispV2Handshake,
 };
 
@@ -98,7 +98,7 @@ async fn create_mux(
 	opts: &Cli,
 ) -> Result<
 	(
-		ClientMux<impl TransportWrite>,
+		ClientMux,
 		impl Future<Output = Result<(), WispError>> + Send,
 	),
 	Box<dyn Error + Send + Sync>,
@@ -115,13 +115,12 @@ async fn create_mux(
 		opts.wisp, opts.packet_size, opts.tcp, opts.streams,
 	);
 
-	let (rx, tx) = TokioWebsocketsTransport(
+	let transport = TokioWebsocketsTransport(
 		tokio_websockets::ClientBuilder::from_uri(opts.wisp.clone())
 			.connect()
 			.await?
 			.0,
-	)
-	.split_fast();
+	);
 
 	let mut extensions: Vec<AnyProtocolExtensionBuilder> = Vec::new();
 	let mut extension_ids: Vec<u8> = Vec::new();
@@ -149,14 +148,13 @@ async fn create_mux(
 
 	let (mux, fut) = if opts.wisp_v2 {
 		ClientMux::new(
-			rx,
-			tx,
+			transport,
 			Some(WispV2Handshake::new(extensions)),
 			extension_ids,
 		)
 		.await?
 	} else {
-		ClientMux::new(rx, tx, None, extension_ids).await?
+		ClientMux::new(transport, None, extension_ids).await?
 	};
 
 	Ok((mux, fut))

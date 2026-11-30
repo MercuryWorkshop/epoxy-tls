@@ -67,9 +67,17 @@ macro_rules! refstruct {
 				}
 			}
 		}
+		impl From<(*mut $name, std::sync::Arc<std::sync::atomic::AtomicBool>)> for $refname {
+			fn from(value: (*mut $name, std::sync::Arc<std::sync::atomic::AtomicBool>)) -> Self {
+				Self {
+					inner: value.0,
+					scope: value.1,
+				}
+			}
+		}
 		impl $refname {
 			#[allow(dead_code)]
-			fn inner(&self) -> Result<&mut $name, crate::EpoxyError> {
+			fn inner_ptr(&self) -> Result<*mut $name, crate::EpoxyError> {
 				if !self.scope.load(std::sync::atomic::Ordering::Acquire) {
 					return Err(crate::EpoxyError::InvalidJsValue(format!(
 						"{} escaped its valid scope",
@@ -77,7 +85,12 @@ macro_rules! refstruct {
 					)));
 				}
 
-				Ok(unsafe { &mut *self.inner })
+				Ok(self.inner)
+			}
+
+			#[allow(dead_code)]
+			fn inner(&self) -> Result<&mut $name, crate::EpoxyError> {
+				Ok(unsafe { &mut *self.inner_ptr()? })
 			}
 		}
 	};

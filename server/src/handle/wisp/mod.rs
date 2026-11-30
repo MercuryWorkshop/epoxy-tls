@@ -326,7 +326,6 @@ async fn handle_stream(
 }
 
 pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow::Result<()> {
-	let (read, write) = stream;
 	cfg_if! {
 		if #[cfg(feature = "twisp")] {
 			let twisp_map = twisp::new_map();
@@ -351,8 +350,7 @@ pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow:
 
 	let (mux, fut) = if let Some(timeout) = CONFIG.wisp.handshake_timeout {
 		Box::pin(ServerMux::with_timeout(
-			read,
-			write,
+			stream,
 			TokioTimer,
 			Duration::from_secs(timeout),
 			buffer_size,
@@ -362,8 +360,7 @@ pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow:
 		.await
 	} else {
 		Box::pin(ServerMux::new(
-			read,
-			write,
+			stream,
 			buffer_size,
 			if is_v2 { extensions } else { None },
 			required,
