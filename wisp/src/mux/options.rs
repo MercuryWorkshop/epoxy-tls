@@ -75,16 +75,10 @@ impl MuxOptions {
 	}
 
 	/// Default options for a server multiplexor.
-	///
-	/// Flow-controlled streams that overflow their queue are closed with
-	/// [`CloseReason::ServerStreamThrottled`].
 	pub fn server() -> Self {
-		Self {
-			flow_enabled_behavior: FlowControlBehavior::CloseStream(
-				CloseReason::ServerStreamThrottled,
-			),
-			..Self::base()
-		}
+		// TODO fix flow control more so normal clients can't trigger flow behavior then start
+		// closing streams
+		Self::base()
 	}
 
 	/// Set the timer used for the handshake timeout.
