@@ -12,7 +12,7 @@ use futures::{
 use js_sys::{Array, Function};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use wisp_mux::{packet::StreamType, ws::Transport, ClientMux, WispError};
+use wisp_mux::{packet::StreamType, ws::Transport, ClientMux, MuxOptions, WispError};
 
 use crate::{
 	client::ws_protocol,
@@ -154,7 +154,7 @@ impl WispProviderInner {
 			None => (None, Vec::new()),
 		};
 		let transport = WispProviderTransport(stream.read, stream.write);
-		let (mux, fut) = ClientMux::new(transport, v2, required).await?;
+		let (mux, fut) = ClientMux::new(transport, v2, required, MuxOptions::client()).await?;
 
 		guard.generation = guard.generation.wrapping_add(1);
 		let generation = guard.generation;

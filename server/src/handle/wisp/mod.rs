@@ -3,7 +3,9 @@ pub mod twisp;
 pub mod utils;
 pub mod wispnet;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+#[cfg(feature = "speed-limit")]
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 use cfg_if::cfg_if;
@@ -21,8 +23,7 @@ use uuid::Uuid;
 use wisp_mux::{
 	packet::{CloseReason, ConnectPacket},
 	stream::MuxStream,
-	timer::TokioTimer,
-	ServerMux,
+	MuxOptions, ServerMux,
 };
 use wispnet::route_wispnet;
 
@@ -329,11 +330,11 @@ pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow:
 	cfg_if! {
 		if #[cfg(feature = "twisp")] {
 			let twisp_map = twisp::new_map();
-			let (extensions, required, buffer_size) = CONFIG.wisp.to_opts().await?;
+			let (extensions, required) = CONFIG.wisp.to_opts().await?;
 
 			let extensions = extensions.map(|x| x.with_extension(twisp::new_ext(twisp_map.clone())));
 		} else {
-			let (extensions, required, buffer_size) = CONFIG.wisp.to_opts().await?;
+			let (extensions, required) = CONFIG.wisp.to_opts().await?;
 		}
 	}
 
@@ -348,25 +349,13 @@ pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow:
 		.clock(async_speed_limit::clock::StandardClock)
 		.build();
 
-	let (mux, fut) = if let Some(timeout) = CONFIG.wisp.handshake_timeout {
-		Box::pin(ServerMux::with_timeout(
-			stream,
-			TokioTimer,
-			Duration::from_secs(timeout),
-			buffer_size,
-			if is_v2 { extensions } else { None },
-			required,
-		))
-		.await
-	} else {
-		Box::pin(ServerMux::new(
-			stream,
-			buffer_size,
-			if is_v2 { extensions } else { None },
-			required,
-		))
-		.await
-	}
+	let (mux, fut) = Box::pin(ServerMux::new(
+		stream,
+		if is_v2 { extensions } else { None },
+		required,
+		CONFIG.wisp.mux_options(MuxOptions::server()),
+	))
+	.await
 	.context("failed to create server multiplexor")?;
 	let mux = Arc::new(mux);
 

@@ -1,4 +1,4 @@
-use std::{sync::atomic::Ordering, time::Duration};
+use std::sync::atomic::Ordering;
 
 use futures::{SinkExt, channel::oneshot};
 
@@ -8,13 +8,12 @@ use crate::{
 	mux::send_info_packet,
 	packet::{CloseReason, ConnectPacket, ContinuePacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
-	timer::{NoTimer, Timer},
 	ws::{Transport, TransportExt},
 };
 
 use super::{
-	Multiplexor, MultiplexorImpl, MuxResult, WispHandshakeResult, WispHandshakeResultKind,
-	WispV2Handshake, get_supported_extensions, handle_handshake,
+	Multiplexor, MultiplexorImpl, MuxOptions, MuxResult, WispHandshakeResult,
+	WispHandshakeResultKind, WispV2Handshake, get_supported_extensions, handle_handshake,
 	inner::{FlowControl, MultiplexorActor, StreamMap, WsEvent},
 	missing_required_extensions, validate_continue_packet,
 };
@@ -59,6 +58,7 @@ pub struct ClientImpl;
 
 impl MultiplexorImpl for ClientImpl {
 	type Actor = ClientActor;
+	const ROLE: Role = Role::Client;
 
 	async fn handshake<T: Transport>(
 		&mut self,
@@ -166,39 +166,19 @@ impl Multiplexor<ClientImpl> {
 	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
 	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
 	/// extensions you require to be supported in the `required_extensions` array.
+	///
+	/// `opts` should usually start from [`MuxOptions::client`].
 	pub async fn new<T: Transport>(
 		transport: T,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
-	) -> Result<MuxResult<ClientImpl>, WispError> {
-		Self::create::<T, NoTimer>(
-			transport,
-			wisp_v2,
-			required_extensions,
-			None,
-			ClientImpl,
-			ClientActor,
-		)
-		.await
-	}
-
-	/// Create a new client side multiplexor with a handshake timeout.
-	///
-	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
-	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
-	/// extensions you require to be supported in the `required_extensions` array.
-	pub async fn with_timeout<RW: Transport, T: Timer>(
-		transport: RW,
-		timer: T,
-		timeout: Duration,
-		wisp_v2: Option<WispV2Handshake>,
-		required_extensions: Vec<u8>,
+		opts: MuxOptions,
 	) -> Result<MuxResult<ClientImpl>, WispError> {
 		Self::create(
 			transport,
 			wisp_v2,
 			required_extensions,
-			Some((timer, timeout)),
+			opts,
 			ClientImpl,
 			ClientActor,
 		)

@@ -3,6 +3,8 @@ use std::{
 	net::{IpAddr, SocketAddr, ToSocketAddrs},
 	ops::RangeInclusive,
 	path::PathBuf,
+	sync::Arc,
+	time::Duration,
 };
 
 use anyhow::bail;
@@ -20,7 +22,8 @@ use wisp_mux::{
 		udp::UdpProtocolExtensionBuilder,
 		AnyProtocolExtensionBuilder,
 	},
-	WispV2Handshake,
+	timer::TokioTimer,
+	MuxOptions, WispV2Handshake,
 };
 
 use crate::{handle::wisp::utils::get_certificates_from_paths, CLI, CONFIG, RESOLVER};
@@ -403,7 +406,18 @@ impl WispConfig {
 	}
 
 	#[doc(hidden)]
-	pub async fn to_opts(&self) -> anyhow::Result<(Option<WispV2Handshake>, Vec<u8>, u32)> {
+	/// Apply the configured buffer size and handshake timeout to `base`.
+	pub fn mux_options(&self, base: MuxOptions) -> MuxOptions {
+		let opts = base.with_buffer_size(self.buffer_size);
+		if let Some(timeout) = self.handshake_timeout {
+			opts.with_timer(Arc::new(TokioTimer))
+				.with_handshake_timeout(Duration::from_secs(timeout))
+		} else {
+			opts
+		}
+	}
+
+	pub async fn to_opts(&self) -> anyhow::Result<(Option<WispV2Handshake>, Vec<u8>)> {
 		if self.wisp_v2 {
 			let mut extensions: Vec<AnyProtocolExtensionBuilder> = Vec::new();
 			let mut required_extensions: Vec<u8> = Vec::new();
@@ -447,17 +461,13 @@ impl WispConfig {
 				None => {}
 			}
 
-			Ok((
-				Some(WispV2Handshake::new(extensions)),
-				required_extensions,
-				self.buffer_size,
-			))
+			Ok((Some(WispV2Handshake::new(extensions)), required_extensions))
 		} else {
 			if self.certificate_extension_required || self.password_extension_required {
 				bail!("certificate/password extension cannot be required without wisp v2");
 			}
 
-			Ok((None, vec![], self.buffer_size))
+			Ok((None, vec![]))
 		}
 	}
 }

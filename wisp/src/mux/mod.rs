@@ -1,8 +1,7 @@
 use std::{
-	future::Future,
+	future::{Future, poll_fn},
 	pin::{Pin, pin},
 	sync::{Arc, atomic::AtomicBool},
-	time::Duration,
 };
 
 use futures::{
@@ -12,13 +11,14 @@ use futures::{
 
 mod client;
 pub(crate) mod inner;
+mod options;
 mod server;
 pub(crate) mod stream_chan;
 
 pub use client::ClientImpl;
 use inner::{MultiplexorActor, MuxInner, WsEvent};
+pub use options::{FlowControlBehavior, MuxOptions};
 pub use server::ServerImpl;
-pub use inner::FlowControlBehavior;
 
 pub type ServerMux = Multiplexor<ServerImpl>;
 pub type ClientMux = Multiplexor<ClientImpl>;
@@ -28,7 +28,6 @@ use crate::{
 	extensions::{AnyProtocolExtension, AnyProtocolExtensionBuilder, udp::UdpProtocolExtension},
 	inner::MuxInnerResult,
 	packet::{CloseReason, InfoPacket, Packet, PacketType},
-	timer::Timer,
 	ws::Transport,
 };
 
@@ -124,6 +123,7 @@ fn missing_required_extensions(
 
 trait MultiplexorImpl {
 	type Actor: MultiplexorActor + 'static;
+	const ROLE: Role;
 
 	async fn handshake<T: Transport>(
 		&mut self,
@@ -146,32 +146,30 @@ pub struct Multiplexor<M: MultiplexorImpl> {
 
 #[expect(private_bounds)]
 impl<M: MultiplexorImpl> Multiplexor<M> {
-	async fn create<RW, T>(
+	async fn create<RW: Transport>(
 		mut transport: RW,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
-		timer: Option<(T, Duration)>,
+		opts: MuxOptions,
 		mut muxer: M,
 		actor: M::Actor,
-	) -> Result<MuxResult<M>, WispError>
-	where
-		RW: Transport,
-		T: Timer,
-	{
-		let handshake_result = if let Some((mut timer, duration)) = timer {
-			match select(
-				pin!(muxer.handshake(&mut transport, wisp_v2, required_extensions)),
-				pin!(timer.sleep(duration)),
-			)
-			.await
-			{
-				Either::Left((ret, _)) => ret?,
-				Either::Right(_) => return Err(WispError::HandshakeTimedOut),
+	) -> Result<MuxResult<M>, WispError> {
+		opts.validate(M::ROLE)?;
+
+		let sleep = opts
+			.handshake_timeout
+			.zip(opts.timer.as_ref())
+			.map(|(duration, timer)| timer.sleep(duration));
+		let handshake_result = {
+			let handshake = pin!(muxer.handshake(&mut transport, wisp_v2, required_extensions));
+			if let Some(mut sleep) = sleep {
+				match select(handshake, poll_fn(|cx| sleep.as_mut().poll_elapsed(cx))).await {
+					Either::Left((ret, _)) => ret?,
+					Either::Right(_) => return Err(WispError::HandshakeTimedOut),
+				}
+			} else {
+				handshake.await?
 			}
-		} else {
-			muxer
-				.handshake(&mut transport, wisp_v2, required_extensions)
-				.await?
 		};
 		let (extensions, extra_packet) = handshake_result.kind.into_parts();
 
@@ -185,6 +183,7 @@ impl<M: MultiplexorImpl> Multiplexor<M> {
 			extra_packet,
 			extensions.clone(),
 			handshake_result.buffer_size,
+			opts,
 		);
 
 		Ok((

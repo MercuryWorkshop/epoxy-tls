@@ -34,6 +34,9 @@ pub enum WispError {
 	/// The Wisp handshake timed out.
 	#[error("Handshake timed out")]
 	HandshakeTimedOut,
+	/// The multiplexor options were invalid.
+	#[error("Invalid multiplexor options: {0}")]
+	InvalidMuxOptions(&'static str),
 
 	/// The stream was closed already.
 	#[error("Stream already closed")]

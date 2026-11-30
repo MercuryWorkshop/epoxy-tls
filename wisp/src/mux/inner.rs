@@ -15,7 +15,10 @@ use rustc_hash::FxHashMap;
 use crate::{
 	WispError,
 	extensions::AnyProtocolExtension,
-	mux::stream_chan::{StreamChanEvent, StreamChanRecv},
+	mux::{
+		options::{FlowControlBehavior, MuxOptions},
+		stream_chan::{StreamChanEvent, StreamChanRecv},
+	},
 	packet::{
 		CloseReason, ConnectPacket, ContinuePacket, MaybeExtensionPacket, Packet, PacketType,
 		StreamType,
@@ -58,19 +61,6 @@ pub(crate) struct StreamMapValue {
 	pub stream: flume::Sender<Payload>,
 }
 
-/// What to do when a stream passes the hard limit of flow control credits
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum FlowControlBehavior {
-	/// Return an error from the mux task
-	Error,
-	/// Drop the overflowing packets
-	Drop,
-	/// Stop reading from the transport
-	Pause,
-	/// Close the offending stream
-	CloseStream(CloseReason),
-}
-
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum FlowControl {
 	/// flow control completely disabled
@@ -97,12 +87,18 @@ pub(crate) struct StreamInfo {
 }
 
 impl StreamInfo {
-	pub fn new(id: u32, flow_status: FlowControl, buffer_size: u32) -> Self {
+	pub fn new(
+		id: u32,
+		flow_status: FlowControl,
+		buffer_size: u32,
+		continue_threshold_percent: u8,
+	) -> Self {
 		debug_assert_ne!(id, 0);
 
-		// 90%
+		// percent is validated to be <= 100 so this always fits
 		#[expect(clippy::cast_possible_truncation)]
-		let target = ((u64::from(buffer_size) * 90) / 100) as u32;
+		let target =
+			((u64::from(buffer_size) * u64::from(continue_threshold_percent)) / 100) as u32;
 
 		Self {
 			id,
@@ -197,9 +193,8 @@ pub(crate) struct MuxInner<T: Transport, M: MultiplexorActor> {
 
 	extensions: Vec<AnyProtocolExtension>,
 	flow_stream_types: Box<[u8]>,
-	flow_enabled_behavior: FlowControlBehavior,
-	flow_disabled_behavior: FlowControlBehavior,
 
+	opts: MuxOptions,
 	mux: M,
 
 	streams: StreamMap,
@@ -228,6 +223,7 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 		downgrade: Option<Packet<'static>>,
 		extensions: Vec<AnyProtocolExtension>,
 		buffer_size: u32,
+		opts: MuxOptions,
 	) -> MuxInnerResult<T, M> {
 		let (actor_tx, actor_rx) = flume::unbounded();
 		let closed = Arc::new(AtomicBool::new(false));
@@ -251,7 +247,10 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 				tx_buf: VecDeque::new(),
 				tx_flush: VecDeque::new(),
 
-				stream_chan: StreamChanRecv::new(),
+				stream_chan: StreamChanRecv::new(
+					opts.send_high_water_mark,
+					opts.send_low_water_mark,
+				),
 
 				actor_rx: actor_rx.into_stream(),
 				actor_tx,
@@ -259,15 +258,16 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 
 				extensions,
 				flow_stream_types: flow_extensions,
-				flow_enabled_behavior: FlowControlBehavior::Pause,
-				flow_disabled_behavior: FlowControlBehavior::Drop,
 
 				mux,
 
 				streams: StreamMap::default(),
 				current_id: 0,
 				buffer_size,
-				queue_buffer_size: buffer_size as usize * 4,
+				queue_buffer_size: (buffer_size as usize)
+					.saturating_mul(opts.stream_queue_multiplier),
+
+				opts,
 			},
 		}
 	}
@@ -386,7 +386,7 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 		}
 
 		let mut budget_exhausted = true;
-		for _ in 0..16 {
+		for _ in 0..self.opts.read_budget {
 			if let Some((_, fut)) = &mut self.rx_pending {
 				if fut.poll_unpin(cx).is_ready() {
 					self.rx_pending = None;
@@ -423,7 +423,7 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 		}
 
 		budget_exhausted = true;
-		for _ in 0..16 {
+		for _ in 0..self.opts.write_budget {
 			if let Poll::Ready(()) = self.transport.poll_ready_unpin(cx)? {
 				if let Some(control_message) = self.tx_buf.pop_front() {
 					match control_message {
@@ -502,7 +502,12 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 		let flow = M::get_flow_control(ty, &self.flow_stream_types);
 		let (data_tx, data_rx) = flume::bounded(self.queue_buffer_size);
 
-		let info = Arc::new(StreamInfo::new(id, flow, self.buffer_size));
+		let info = Arc::new(StreamInfo::new(
+			id,
+			flow,
+			self.buffer_size,
+			self.opts.continue_threshold_percent,
+		));
 		let val = StreamMapValue {
 			info: info.clone(),
 			stream: data_tx,
@@ -545,9 +550,9 @@ impl<T: Transport, M: MultiplexorActor> MuxInner<T, M> {
 						Err(TrySendError::Disconnected(_)) => Ok(false),
 						Err(TrySendError::Full(data)) => {
 							let behavior = if stream.info.flow_status == FlowControl::Disabled {
-								self.flow_disabled_behavior
+								self.opts.flow_disabled_behavior
 							} else {
-								self.flow_enabled_behavior
+								self.opts.flow_enabled_behavior
 							};
 
 							match behavior {

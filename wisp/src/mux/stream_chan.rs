@@ -16,9 +16,6 @@ use crate::{
 	ws::{Payload, PayloadRef},
 };
 
-const HIGH_WATER_MARK: usize = 256 * 1024;
-const LOW_WATER_MARK: usize = 64 * 1024;
-
 pub enum StreamChanEvent {
 	Packet(u32, usize, Payload),
 	Close(u32, CloseReason, oneshot::Sender<Result<(), WispError>>),
@@ -33,6 +30,9 @@ impl StreamChanEvent {
 }
 
 struct StreamChan {
+	high_water_mark: usize,
+	low_water_mark: usize,
+
 	send_waiters: Mutex<WaiterList>,
 	to_send: AtomicUsize,
 
@@ -57,10 +57,13 @@ impl Drop for StreamChanRecv {
 	}
 }
 impl StreamChanRecv {
-	pub fn new() -> Self {
+	pub fn new(high_water_mark: usize, low_water_mark: usize) -> Self {
 		let (tx, rx) = flume::unbounded();
 		Self {
 			state: Arc::new(StreamChan {
+				high_water_mark,
+				low_water_mark,
+
 				send_waiters: Mutex::new(WaiterList::new()),
 				to_send: AtomicUsize::new(0),
 
@@ -123,7 +126,7 @@ impl StreamChanRecv {
 		self.to_flush += self.to_send as u64;
 		self.to_send = 0;
 
-		if val <= LOW_WATER_MARK {
+		if val <= self.state.low_water_mark {
 			let mut locked = self
 				.state
 				.send_waiters
@@ -339,7 +342,7 @@ impl Sink<PayloadRef<'_>> for StreamChanSend {
 	fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
 		let this = self.get_mut();
 		if this.send_waker.is_none()
-			&& this.state.to_send.load(Ordering::Relaxed) <= HIGH_WATER_MARK
+			&& this.state.to_send.load(Ordering::Relaxed) <= this.state.high_water_mark
 		{
 			return Poll::Ready(Ok(()));
 		}
@@ -349,7 +352,7 @@ impl Sink<PayloadRef<'_>> for StreamChanSend {
 			.send_waiters
 			.lock()
 			.expect("send_waiters was poisoned");
-		if this.state.to_send.load(Ordering::Relaxed) <= HIGH_WATER_MARK {
+		if this.state.to_send.load(Ordering::Relaxed) <= this.state.high_water_mark {
 			locked.take_and_remove(&mut this.send_waker);
 			return Poll::Ready(Ok(()));
 		}

@@ -1,7 +1,6 @@
 use std::{
 	collections::HashMap,
 	sync::atomic::{AtomicU32, Ordering},
-	time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -18,9 +17,8 @@ use wisp_mux::{
 	},
 	packet::{CloseReason, ConnectPacket},
 	stream::{MuxStream, MuxStreamRead, MuxStreamWrite},
-	timer::TokioTimer,
 	ws::Transport,
-	ClientMux, Role, WispError, WispV2Handshake,
+	ClientMux, MuxOptions, Role, WispError, WispV2Handshake,
 };
 
 use crate::{route::WispResult, stream::ClientStream, CLIENTS, CONFIG};
@@ -207,18 +205,13 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 	let handshake = Some(WispV2Handshake::new(extensions));
 	let required = vec![WispnetServerProtocolExtension::ID];
 
-	let (mux, fut) = if let Some(timeout) = CONFIG.wisp.handshake_timeout {
-		Box::pin(ClientMux::with_timeout(
-			stream,
-			TokioTimer,
-			Duration::from_secs(timeout),
-			handshake,
-			required,
-		))
-		.await
-	} else {
-		Box::pin(ClientMux::new(stream, handshake, required)).await
-	}
+	let (mux, fut) = Box::pin(ClientMux::new(
+		stream,
+		handshake,
+		required,
+		CONFIG.wisp.mux_options(MuxOptions::client()),
+	))
+	.await
 	.context("failed to create client multiplexor")?;
 
 	let is_private = mux

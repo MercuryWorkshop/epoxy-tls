@@ -35,7 +35,7 @@ use wisp_mux::{
 	},
 	packet::StreamType,
 	ws::TokioWebsocketsTransport,
-	ClientMux, WispError, WispV2Handshake,
+	ClientMux, MuxOptions, WispError, WispV2Handshake,
 };
 
 #[global_allocator]
@@ -151,10 +151,11 @@ async fn create_mux(
 			transport,
 			Some(WispV2Handshake::new(extensions)),
 			extension_ids,
+			MuxOptions::client(),
 		)
 		.await?
 	} else {
-		ClientMux::new(transport, None, extension_ids).await?
+		ClientMux::new(transport, None, extension_ids, MuxOptions::client()).await?
 	};
 
 	Ok((mux, fut))
@@ -168,7 +169,7 @@ async fn real_main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
 	let addr_dest = opts.tcp.ip().to_string();
 	let addr_dest_port = opts.tcp.port();
-	let (mux, fut) = create_mux(&opts).await?;
+	let (mux, fut) = Box::pin(create_mux(&opts)).await?;
 
 	let motd_extension = mux
 		.get_extensions()

@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use futures::SinkExt;
 
 use crate::{
@@ -7,13 +5,12 @@ use crate::{
 	inner::StreamInfo,
 	packet::{CloseReason, ConnectPacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
-	timer::{NoTimer, Timer},
 	ws::{Transport, TransportExt},
 };
 
 use super::{
-	Multiplexor, MultiplexorImpl, MuxResult, WispHandshakeResult, WispHandshakeResultKind,
-	WispV2Handshake, get_supported_extensions, handle_handshake,
+	Multiplexor, MultiplexorImpl, MuxOptions, MuxResult, WispHandshakeResult,
+	WispHandshakeResultKind, WispV2Handshake, get_supported_extensions, handle_handshake,
 	inner::{FlowControl, MultiplexorActor, StreamMap},
 	missing_required_extensions, send_info_packet,
 };
@@ -68,6 +65,7 @@ pub struct ServerImpl {
 
 impl MultiplexorImpl for ServerImpl {
 	type Actor = ServerActor;
+	const ROLE: Role = Role::Server;
 
 	async fn handshake<T: Transport>(
 		&mut self,
@@ -174,57 +172,25 @@ impl Multiplexor<ServerImpl> {
 	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
 	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
 	/// extensions you require to be supported in the `required_extensions` array.
+	///
+	/// `opts` should usually start from [`MuxOptions::server`].
 	pub async fn new<T: Transport>(
 		transport: T,
-		buffer_size: u32,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
+		opts: MuxOptions,
 	) -> Result<MuxResult<ServerImpl>, WispError> {
 		let (stream_tx, stream_rx) = flume::unbounded();
 
 		let mux = ServerImpl {
-			buffer_size,
+			buffer_size: opts.buffer_size,
 			stream_rx,
 		};
 		let actor = ServerActor {
 			stream_tx: Some(stream_tx),
 		};
 
-		Self::create::<T, NoTimer>(transport, wisp_v2, required_extensions, None, mux, actor).await
-	}
-
-	/// Create a new server-side multiplexor with a handshake timeout.
-	///
-	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
-	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
-	/// extensions you require to be supported in the `required_extensions` array.
-	pub async fn with_timeout<RW: Transport, T: Timer>(
-		transport: RW,
-		timer: T,
-		timeout: Duration,
-		buffer_size: u32,
-		wisp_v2: Option<WispV2Handshake>,
-		required_extensions: Vec<u8>,
-	) -> Result<MuxResult<ServerImpl>, WispError> {
-		let (stream_tx, stream_rx) = flume::unbounded();
-
-		let mux = ServerImpl {
-			buffer_size,
-			stream_rx,
-		};
-		let actor = ServerActor {
-			stream_tx: Some(stream_tx),
-		};
-
-		Self::create(
-			transport,
-			wisp_v2,
-			required_extensions,
-			Some((timer, timeout)),
-			mux,
-			actor,
-		)
-		.await
+		Self::create(transport, wisp_v2, required_extensions, opts, mux, actor).await
 	}
 
 	/// Wait for a stream to be created.
