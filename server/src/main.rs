@@ -16,7 +16,7 @@ use hickory_resolver::{
 	TokioResolver,
 };
 use lazy_static::lazy_static;
-use listener::ServerListener;
+use listener::{PeerAddr, ServerListener};
 use log::{debug, error, info, trace, warn};
 use route::{route_stats, ServerRouteResult};
 use stats::generate_stats;
@@ -289,9 +289,13 @@ async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
 
 	loop {
 		match stats_listener.accept().await {
-			Ok((stream, _)) => {
+			Ok(incoming) => {
 				tokio::spawn(async move {
-					if let Err(e) = Box::pin(route_stats(stream)).await {
+					let res = async {
+						let (stream, _) = incoming.into_stream().await?;
+						Box::pin(route_stats(stream)).await
+					};
+					if let Err(e) = res.await {
 						error!("error while routing stats client: {:?}", e);
 					}
 				});
@@ -316,25 +320,33 @@ async fn listen_wisp() -> Result<()> {
 	loop {
 		let stats_endpoint = stats_endpoint.clone();
 		match listener.accept().await {
-			Ok((stream, client_id)) => {
+			Ok(incoming) => {
 				tokio::spawn(async move {
-					let res = Box::pin(route::route(
-						stream,
-						stats_endpoint,
-						move |stream, maybe_ip| {
-							let client_id = if let Some(ip) = maybe_ip {
-								format!("{client_id} ({ip})")
-							} else {
-								client_id
-							};
+					let res = async {
+						let (stream, peer) = incoming.into_stream().await?;
+						let client_id = match peer {
+							PeerAddr::Unix(None) => format!("{}-unix_socket", Uuid::new_v4()),
+							peer => peer.to_string(),
+						};
 
-							trace!("routed {:?}: {}", client_id, stream);
-							handle_stream(stream, client_id);
-						},
-					))
-					.await;
+						Box::pin(route::route(
+							stream,
+							stats_endpoint,
+							move |stream, maybe_ip| {
+								let client_id = if let Some(ip) = maybe_ip {
+									format!("{client_id} ({ip})")
+								} else {
+									client_id
+								};
 
-					if let Err(e) = res {
+								trace!("routed {:?}: {}", client_id, stream);
+								handle_stream(stream, client_id);
+							},
+						))
+						.await
+					};
+
+					if let Err(e) = res.await {
 						error!("error while routing client: {:?}", e);
 					}
 				});
