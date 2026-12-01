@@ -31,6 +31,8 @@ pub mod config;
 #[doc(hidden)]
 mod handle;
 #[doc(hidden)]
+mod limit;
+#[doc(hidden)]
 mod listener;
 #[doc(hidden)]
 mod registry;

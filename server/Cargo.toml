@@ -59,6 +59,7 @@ speed-limit = ["dep:async-speed-limit"]
 tokio-console = ["dep:console-subscriber"]
 
 [dev-dependencies]
+tokio = { version = "1.43.0", features = ["full", "test-util"] }
 tokio-websockets = { version = "0.13.2", features = ["client", "fastrand", "server", "sha1_smol"] }
 
 [build-dependencies]
