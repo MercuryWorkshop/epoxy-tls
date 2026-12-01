@@ -71,9 +71,7 @@ pub async fn forward<F: Frontend>(kind: UpstreamKind, mut frontend: F, stream: &
 			forward_wispnet(&mut frontend, stream, &up, &down).await
 		}
 		#[cfg(feature = "twisp")]
-		UpstreamKind::Pty(..) => {
-			ForwardEnd::Failed(anyhow::anyhow!("twisp is only supported over wisp"))
-		}
+		UpstreamKind::Pty(..) => ForwardEnd::Failed(anyhow::anyhow!("twisp is only supported over wisp")),
 	};
 
 	frontend.finish(end).await;

@@ -41,13 +41,13 @@ mod route;
 #[doc(hidden)]
 mod stats;
 #[doc(hidden)]
+mod transport;
+#[doc(hidden)]
 mod upgrade;
 #[doc(hidden)]
 mod upstream;
 #[doc(hidden)]
 mod user;
-#[doc(hidden)]
-mod transport;
 #[doc(hidden)]
 mod util_chain;
 
@@ -353,8 +353,6 @@ async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
 	match routed {
 		Routed::Wisp { transport, v2 } => Box::pin(handle_wisp(transport, v2, client)).await,
 		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, client)).await,
-		Routed::WsProxy { ws, path, udp } => {
-			Box::pin(handle_wsproxy(ws, client, path, udp)).await
-		}
+		Routed::WsProxy { ws, path, udp } => Box::pin(handle_wsproxy(ws, client, path, udp)).await,
 	}
 }

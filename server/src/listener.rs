@@ -57,7 +57,11 @@ impl AsyncRead for RawStream {
 }
 
 impl AsyncWrite for RawStream {
-	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+	fn poll_write(
+		self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<usize>> {
 		each!(self.get_mut(), x => Pin::new(x).poll_write(cx, buf))
 	}
 
@@ -125,11 +129,7 @@ impl Incoming {
 
 	pub async fn into_stream(self) -> anyhow::Result<(ServerStream, PeerAddr)> {
 		let stream = match self.tls {
-			Some(tls) => Either::Right(
-				tls.accept(self.raw)
-					.await
-					.context("tls handshake failed")?,
-			),
+			Some(tls) => Either::Right(tls.accept(self.raw).await.context("tls handshake failed")?),
 			None => Either::Left(self.raw),
 		};
 		Ok((stream, self.peer))

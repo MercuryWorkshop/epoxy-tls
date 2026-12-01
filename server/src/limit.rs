@@ -46,8 +46,9 @@ impl Limiter {
 	/// transfer.
 	pub fn charge(&self, n: usize) -> Option<Duration> {
 		let now = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-		let cost = u64::try_from(n as u128 * u128::from(NANOS_PER_SEC) / u128::from(self.bytes_per_sec))
-			.unwrap_or(u64::MAX);
+		let cost =
+			u64::try_from(n as u128 * u128::from(NANOS_PER_SEC) / u128::from(self.bytes_per_sec))
+				.unwrap_or(u64::MAX);
 
 		let advance = |next_free: u64| next_free.max(now).saturating_add(cost);
 		let prev = self.next_free.update(Relaxed, Relaxed, advance);
@@ -155,7 +156,11 @@ impl<W: AsyncWrite> Metered<W> {
 }
 
 impl<W: AsyncWrite> AsyncWrite for Metered<W> {
-	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+	fn poll_write(
+		self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<usize>> {
 		self.poll_metered(cx, |inner, cx| inner.poll_write(cx, buf))
 	}
 

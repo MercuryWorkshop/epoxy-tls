@@ -139,7 +139,11 @@ async fn serve_mux_stream(ctx: Arc<WispCtx>, connect: ConnectPacket, mut stream:
 		() = ctx.shutdown.listen() => {},
 	}
 
-	debug!("stream {} disconnected for client {}", handle.id(), client.id);
+	debug!(
+		"stream {} disconnected for client {}",
+		handle.id(),
+		client.id
+	);
 }
 
 /// The authenticated password-extension user, if any. Invalid credentials fail the handshake.

@@ -33,7 +33,10 @@ impl ConnectError {
 				CloseCode::INTERNAL_SERVER_ERROR,
 				"host did not resolve to any addrs",
 			),
-			Self::Failed(_) => (CloseCode::INTERNAL_SERVER_ERROR, "failed to connect to host"),
+			Self::Failed(_) => (
+				CloseCode::INTERNAL_SERVER_ERROR,
+				"failed to connect to host",
+			),
 		}
 	}
 }
@@ -214,7 +217,10 @@ mod tests {
 
 		assert_eq!(parse_target("/1.2.3.4", false).err(), Some("invalid port"));
 		assert_eq!(parse_target("/:80", false).err(), Some("invalid host"));
-		assert_eq!(parse_target("/h:notaport", false).err(), Some("invalid port"));
+		assert_eq!(
+			parse_target("/h:notaport", false).err(),
+			Some("invalid port")
+		);
 	}
 
 	#[test]

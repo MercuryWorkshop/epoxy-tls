@@ -30,9 +30,18 @@ use crate::{
 };
 
 pub enum Routed {
-	Wisp { transport: WispTransport, v2: bool },
-	Wispnet { transport: WispTransport },
-	WsProxy { ws: WsStream, path: String, udp: bool },
+	Wisp {
+		transport: WispTransport,
+		v2: bool,
+	},
+	Wispnet {
+		transport: WispTransport,
+	},
+	WsProxy {
+		ws: WsStream,
+		path: String,
+		udp: bool,
+	},
 }
 
 impl Routed {
@@ -316,7 +325,10 @@ mod tests {
 			.await
 			.unwrap();
 		let (server, _) = listener.accept().await.unwrap();
-		(tokio_util::either::Either::Left(RawStream::Tcp(server)), client)
+		(
+			tokio_util::either::Either::Left(RawStream::Tcp(server)),
+			client,
+		)
 	}
 
 	async fn route_ws(uri: &'static str) -> Routed {
@@ -333,9 +345,15 @@ mod tests {
 
 	#[tokio::test]
 	async fn routes_websockets() {
-		assert!(matches!(route_ws("ws://localhost/").await, Routed::Wisp { .. }));
+		assert!(matches!(
+			route_ws("ws://localhost/").await,
+			Routed::Wisp { .. }
+		));
 		// wispnet is not enabled by default
-		assert!(matches!(route_ws("ws://localhost/?net").await, Routed::Wisp { .. }));
+		assert!(matches!(
+			route_ws("ws://localhost/?net").await,
+			Routed::Wisp { .. }
+		));
 		assert!(matches!(
 			route_ws("ws://localhost/1.2.3.4:80").await,
 			Routed::WsProxy { path, udp: false, .. } if path == "/1.2.3.4:80"

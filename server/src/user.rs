@@ -57,9 +57,7 @@ pub fn derive(
 		},
 		Some(IpAddr::V6(addr)) if !addr.is_loopback() => {
 			let prefix = v6_prefix.min(128);
-			let mask = u128::MAX
-				.checked_shl(128 - u32::from(prefix))
-				.unwrap_or(0);
+			let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
 			UserId::Ip {
 				addr: Ipv6Addr::from_bits(addr.to_bits() & mask).into(),
 				prefix,

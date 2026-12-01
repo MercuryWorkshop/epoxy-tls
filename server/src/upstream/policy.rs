@@ -110,7 +110,13 @@ mod tests {
 			allow_non_global: false,
 			..Default::default()
 		};
-		for addr in ["10.0.0.1", "192.168.1.1", "fe80::1", "fc00::1", "100.64.0.1"] {
+		for addr in [
+			"10.0.0.1",
+			"192.168.1.1",
+			"fe80::1",
+			"fc00::1",
+			"100.64.0.1",
+		] {
 			assert!(!ip_allowed(ip(addr), &cfg), "{addr} should be blocked");
 		}
 		for addr in ["1.1.1.1", "2606:4700::1111"] {

@@ -123,7 +123,12 @@ impl ClientEntry {
 	/// Settles which user this client belongs to. Called once identity is known (after the wisp
 	/// handshake for password users).
 	pub fn attach_user(&self, password_user: Option<String>) {
-		let id = user::derive(password_user, self.ip, self.id, CONFIG.server.ipv6_user_prefix);
+		let id = user::derive(
+			password_user,
+			self.ip,
+			self.id,
+			CONFIG.server.ipv6_user_prefix,
+		);
 		// a second attach drops the new handle, releasing it again
 		let _ = self.user.set(user::acquire(id));
 	}
@@ -132,7 +137,11 @@ impl ClientEntry {
 		self.user.get()
 	}
 
-	pub fn open_stream(self: &Arc<Self>, requested: ConnectPacket, upstream: &Upstream) -> StreamHandle {
+	pub fn open_stream(
+		self: &Arc<Self>,
+		requested: ConnectPacket,
+		upstream: &Upstream,
+	) -> StreamHandle {
 		let id = Uuid::new_v4();
 		let entry = Arc::new(StreamEntry {
 			requested,
