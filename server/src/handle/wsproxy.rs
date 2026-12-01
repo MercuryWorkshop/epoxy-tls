@@ -1,4 +1,4 @@
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use futures_util::{SinkExt, StreamExt};
 use log::debug;
@@ -7,13 +7,13 @@ use tokio::{
 	select,
 };
 use tokio_websockets::CloseCode;
-use uuid::Uuid;
 use wisp_mux::packet::{CloseReason, ConnectPacket, StreamType};
 
 use crate::{
 	stream::{WebSocketFrame, WebSocketStreamWrapper},
-	upstream::{self, ConnectError, Upstream, UpstreamKind},
-	CLIENTS, CONFIG,
+	registry::ClientEntry,
+	upstream::{self, ConnectError, UpstreamKind},
+	CONFIG,
 };
 
 impl ConnectError {
@@ -38,10 +38,12 @@ impl ConnectError {
 #[allow(clippy::too_many_lines)]
 pub async fn handle_wsproxy(
 	mut ws: WebSocketStreamWrapper,
-	id: String,
+	client: Arc<ClientEntry>,
 	path: String,
 	udp: bool,
 ) -> anyhow::Result<()> {
+	client.attach_user(None);
+
 	if udp && !CONFIG.stream.allow_wsproxy_udp {
 		let _ = ws
 			.close(CloseCode::POLICY_VIOLATION, "udp is blocked")
@@ -76,36 +78,27 @@ pub async fn handle_wsproxy(
 		port,
 	};
 
-	let requested_stream = connect.clone();
-	let Upstream {
-		resolved: resolved_stream,
-		kind: stream,
-	} = match upstream::connect(connect).await {
+	let requested = connect.clone();
+	let upstream = match upstream::connect(connect).await {
 		Ok(upstream) => upstream,
 		Err(err) => {
-			debug!("failed to connect wsproxy client id {id:?}: {err}");
+			debug!("failed to connect wsproxy client {}: {err}", client.id);
 			let (code, reason) = err.ws_close();
 			let _ = ws.close(code, reason).await;
 			return Ok(());
 		}
 	};
 
-	let uuid = Uuid::new_v4();
-
+	let handle = client.open_stream(requested, &upstream);
 	debug!(
-		"new wsproxy client id {:?} connected: (stream uuid {:?}) {:?} {:?}",
-		id, uuid, requested_stream, resolved_stream
+		"new wsproxy client {} connected: (stream {}) {:?} {:?}",
+		client.id,
+		handle.id(),
+		handle.entry().requested,
+		upstream.resolved
 	);
 
-	if let Some(client) = CLIENTS.lock().await.get(&id) {
-		client
-			.0
-			.lock()
-			.await
-			.insert(uuid, (requested_stream, resolved_stream.clone()));
-	}
-
-	match stream {
+	match upstream.kind {
 		UpstreamKind::Tcp(stream) => {
 			let mut stream = BufReader::new(stream);
 			let ret: anyhow::Result<()> = async {
@@ -178,18 +171,7 @@ pub async fn handle_wsproxy(
 				.close(CloseCode::POLICY_VIOLATION, "twisp is not supported")
 				.await;
 		}
-		UpstreamKind::Wispnet {
-			mut stream,
-			server: mux_id,
-		} => {
-			if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
-				client
-					.0
-					.lock()
-					.await
-					.insert(uuid, (resolved_stream.clone(), resolved_stream));
-			}
-
+		UpstreamKind::Wispnet { mut stream, .. } => {
 			let ret: anyhow::Result<()> = async {
 				loop {
 					select! {
@@ -217,10 +199,6 @@ pub async fn handle_wsproxy(
 			}
 			.await;
 
-			if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
-				client.0.lock().await.remove(&uuid);
-			}
-
 			match ret {
 				Ok(()) => {
 					let _ = ws.close(CloseCode::NORMAL_CLOSURE, "").await;
@@ -233,13 +211,10 @@ pub async fn handle_wsproxy(
 	}
 
 	debug!(
-		"wsproxy client id {:?} disconnected (stream uuid {:?})",
-		id, uuid
+		"wsproxy client {} disconnected (stream {})",
+		client.id,
+		handle.id()
 	);
-
-	if let Some(client) = CLIENTS.lock().await.get(&id) {
-		client.0.lock().await.remove(&uuid);
-	}
 
 	Ok(())
 }

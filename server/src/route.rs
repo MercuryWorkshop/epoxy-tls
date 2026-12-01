@@ -1,7 +1,6 @@
 //! Deciding what an accepted connection is: wisp, wispnet, wsproxy, or plain HTTP.
 
 use std::{
-	fmt,
 	io::Cursor,
 	net::{IpAddr, SocketAddr},
 	sync::{Arc, Mutex},
@@ -23,6 +22,7 @@ use crate::{
 	config::{SocketTransport, StatsEndpoint},
 	generate_stats,
 	listener::ServerStream,
+	registry::ClientKind,
 	transport::{self, WispTransport, WsStream},
 	upgrade::{is_upgrade_request, upgrade},
 	util_chain::chain,
@@ -35,12 +35,15 @@ pub enum Routed {
 	WsProxy { ws: WsStream, path: String, udp: bool },
 }
 
-impl fmt::Display for Routed {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Routed {
+	pub fn client_kind(&self) -> ClientKind {
 		match self {
-			Self::Wisp { .. } => write!(f, "Wisp"),
-			Self::Wispnet { .. } => write!(f, "Wispnet"),
-			Self::WsProxy { path, udp, .. } => write!(f, "WsProxy path {path:?} udp {udp:?}"),
+			Self::Wisp { .. } => ClientKind::Wisp,
+			Self::Wispnet { .. } => ClientKind::Wispnet,
+			Self::WsProxy { path, udp, .. } => ClientKind::WsProxy {
+				path: path.clone(),
+				udp: *udp,
+			},
 		}
 	}
 }
@@ -55,7 +58,7 @@ pub struct RouteResult {
 /// HTTP requests (stats, `non_ws_response`) are answered here and yield `None`.
 pub async fn route(stream: ServerStream) -> anyhow::Result<Option<RouteResult>> {
 	match CONFIG.server.transport {
-		SocketTransport::WebSocket => route_http(stream).await,
+		SocketTransport::WebSocket => Box::pin(route_http(stream)).await,
 		SocketTransport::LengthDelimitedLe => Ok(Some(RouteResult {
 			routed: Routed::Wisp {
 				transport: Either::Right(transport::length_delimited(stream)),
@@ -68,7 +71,10 @@ pub async fn route(stream: ServerStream) -> anyhow::Result<Option<RouteResult>> 
 
 pub async fn route_stats(stream: ServerStream) -> anyhow::Result<()> {
 	Builder::new()
-		.serve_connection(TokioIo::new(stream), service_fn(|_| send_stats()))
+		.serve_connection(
+			TokioIo::new(stream),
+			service_fn(|_| std::future::ready(send_stats())),
+		)
 		.await?;
 	Ok(())
 }
@@ -95,7 +101,7 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 	Builder::new()
 		.serve_connection(
 			TokioIo::new(stream),
-			service_fn(move |req| respond(req, service_slot.clone())),
+			service_fn(move |req| std::future::ready(respond(req, &service_slot))),
 		)
 		.with_upgrades()
 		.await?;
@@ -132,7 +138,7 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 
 type Body = Full<Bytes>;
 
-async fn respond(mut req: Request<Incoming>, slot: Slot) -> anyhow::Result<Response<Body>> {
+fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Response<Body>> {
 	if !is_upgrade_request(&req) {
 		let stats_endpoint = CONFIG
 			.server
@@ -140,7 +146,7 @@ async fn respond(mut req: Request<Incoming>, slot: Slot) -> anyhow::Result<Respo
 			.as_ref()
 			.and_then(StatsEndpoint::get_endpoint);
 		if stats_endpoint.is_some_and(|x| req.uri().path() == x) {
-			return send_stats().await;
+			return send_stats();
 		}
 
 		debug!("sent non_ws_response to http client");
@@ -233,8 +239,8 @@ fn non_ws_resp() -> anyhow::Result<Response<Body>> {
 		.body(Body::new(CONFIG.server.non_ws_response.as_bytes().into()))?)
 }
 
-async fn send_stats() -> anyhow::Result<Response<Body>> {
-	match generate_stats().await {
+fn send_stats() -> anyhow::Result<Response<Body>> {
+	match generate_stats() {
 		Ok(x) => {
 			debug!("sent server stats to http client");
 			Ok(Response::builder()
@@ -242,7 +248,7 @@ async fn send_stats() -> anyhow::Result<Response<Body>> {
 				.body(Body::new(x.into()))?)
 		}
 		Err(x) => {
-			error!("failed to send stats to http client: {:?}", x);
+			error!("failed to send stats to http client: {x:?}");
 			Ok(Response::builder()
 				.status(StatusCode::INTERNAL_SERVER_ERROR)
 				.body(Body::new(x.to_string().into()))?)

@@ -128,6 +128,9 @@ pub struct ServerConfig {
 	/// server, not counting the one that connects to us. The client address is taken this many
 	/// entries from the right (0 = the last entry). X-Real-IP takes precedence when present.
 	pub real_ip_trusted_hops: usize,
+	/// IPv6 clients are grouped into one user (for limits and stats) per prefix of this many
+	/// bits, since a single client usually controls a whole /64. At most 128.
+	pub ipv6_user_prefix: u8,
 	/// String sent to a request that is not a websocket upgrade request.
 	pub non_ws_response: String,
 
@@ -332,6 +335,10 @@ pub async fn validate_config_cache() {
 	let _ = CONFIG_CACHE.allowed_ports;
 	// validates wisp config
 	CONFIG.wisp.to_opts().await.unwrap();
+	assert!(
+		CONFIG.server.ipv6_user_prefix <= 128,
+		"server.ipv6_user_prefix must be at most 128"
+	);
 	// constructs resolver
 	RESOLVER.clear_cache();
 }
@@ -366,6 +373,7 @@ impl Default for ServerConfig {
 
 			use_real_ip_headers: false,
 			real_ip_trusted_hops: 0,
+			ipv6_user_prefix: 64,
 			non_ws_response: ":3".to_string(),
 
 			max_message_size: 64 * 1024,

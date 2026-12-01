@@ -6,6 +6,7 @@ use std::{
 	fmt,
 	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 	str::FromStr,
+	sync::Arc,
 };
 
 use anyhow::Context;
@@ -21,7 +22,7 @@ use wisp_mux::{
 	stream::MuxStream,
 };
 
-use crate::{handle::wisp::wispnet, CONFIG, RESOLVER};
+use crate::{handle::wisp::wispnet, registry::ClientEntry, CONFIG, RESOLVER};
 
 /// Why a connect request could not be served.
 #[derive(Debug)]
@@ -68,8 +69,7 @@ pub enum UpstreamKind {
 	/// A stream on another client's wispnet server.
 	Wispnet {
 		stream: MuxStream,
-		/// Client id of the wispnet server.
-		server: String,
+		server: Arc<ClientEntry>,
 	},
 }
 
@@ -78,6 +78,9 @@ pub enum UdpUpstream {
 	Socks5(Socks5Datagram<TcpStream>, TargetAddr),
 }
 
+// fast-socks5's datagram futures hold a 64k buffer. Boxing them would allocate that per datagram,
+// so they stay inline in the (already boxed) task instead.
+#[allow(clippy::large_futures)]
 impl UdpUpstream {
 	pub async fn send(&self, buf: &[u8]) -> anyhow::Result<()> {
 		match self {
@@ -170,7 +173,7 @@ async fn connect_tcp(target: SocketAddr) -> anyhow::Result<TcpStream> {
 			socks5,
 			target.ip().to_string(),
 			target.port(),
-			Default::default(),
+			fast_socks5::client::Config::default(),
 		)
 		.await
 		.with_context(|| format!("failed to connect to {target} over socks5 {socks5}"))?

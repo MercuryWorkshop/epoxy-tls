@@ -3,7 +3,7 @@
 #![deny(clippy::todo)]
 #![allow(unexpected_cfgs)]
 
-use std::{collections::HashMap, fs::read_to_string, future::Future, net::IpAddr, pin::Pin};
+use std::{fs::read_to_string, future::Future, net::IpAddr, pin::Pin};
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
@@ -24,16 +24,16 @@ use stats::generate_stats;
 use tokio::{
 	runtime,
 	signal::unix::{signal, SignalKind},
-	sync::{oneshot, Mutex},
+	sync::oneshot,
 };
-use uuid::Uuid;
-use wisp_mux::packet::ConnectPacket;
 
 pub mod config;
 #[doc(hidden)]
 mod handle;
 #[doc(hidden)]
 mod listener;
+#[doc(hidden)]
+mod registry;
 #[doc(hidden)]
 mod route;
 #[doc(hidden)]
@@ -45,12 +45,11 @@ mod upgrade;
 #[doc(hidden)]
 mod upstream;
 #[doc(hidden)]
+mod user;
+#[doc(hidden)]
 mod transport;
 #[doc(hidden)]
 mod util_chain;
-
-#[doc(hidden)]
-type Client = (Mutex<HashMap<Uuid, (ConnectPacket, ConnectPacket)>>, String);
 
 #[doc(hidden)]
 #[derive(Debug)]
@@ -106,8 +105,6 @@ lazy_static! {
 			Config::default()
 		}
 	};
-	#[doc(hidden)]
-	pub static ref CLIENTS: Mutex<HashMap<String, Client>> = Mutex::new(HashMap::new());
 	#[doc(hidden)]
 	pub static ref RESOLVER: Resolver = {
 		if CONFIG.stream.dns_servers.is_empty() {
@@ -273,7 +270,7 @@ fn spawn_aux() {
 async fn listen_stats_cli() {
 	let mut sig = signal(SignalKind::user_defined1()).unwrap();
 	while sig.recv().await.is_some() {
-		match generate_stats().await {
+		match generate_stats() {
 			Ok(stats) => info!("Stats:\n{}", stats),
 			Err(err) => error!("error while creating stats {:?}", err),
 		}
@@ -335,24 +332,21 @@ async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
 		return Ok(());
 	};
 
-	let id = match (peer, real_ip) {
-		(PeerAddr::Unix(None), _) => format!("{}-unix_socket", Uuid::new_v4()),
-		(peer, Some(ip)) => format!("{peer} ({ip})"),
-		(peer, None) => peer.to_string(),
-	};
-	trace!("routed {id:?}: {routed}");
-
-	CLIENTS.lock().await.insert(
-		id.clone(),
-		(Mutex::new(HashMap::new()), routed.to_string()),
+	let guard = registry::register_client(routed.client_kind(), peer, real_ip);
+	let client = guard.entry().clone();
+	trace!(
+		"routed client {} from {} ({:?}): {}",
+		client.id,
+		client.peer,
+		client.ip,
+		client.kind
 	);
-	let res = match routed {
-		Routed::Wisp { transport, v2 } => Box::pin(handle_wisp(transport, v2, id.clone())).await,
-		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, id.clone())).await,
+
+	match routed {
+		Routed::Wisp { transport, v2 } => Box::pin(handle_wisp(transport, v2, client)).await,
+		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, client)).await,
 		Routed::WsProxy { ws, path, udp } => {
-			Box::pin(handle_wsproxy(WebSocketStreamWrapper(ws), id.clone(), path, udp)).await
+			Box::pin(handle_wsproxy(WebSocketStreamWrapper(ws), client, path, udp)).await
 		}
-	};
-	CLIENTS.lock().await.remove(&id);
-	res
+	}
 }

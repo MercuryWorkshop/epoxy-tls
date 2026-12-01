@@ -1,6 +1,9 @@
 use std::{
 	collections::HashMap,
-	sync::atomic::{AtomicU32, Ordering},
+	sync::{
+		atomic::{AtomicU32, Ordering},
+		Arc,
+	},
 };
 
 use anyhow::{Context, Result};
@@ -10,7 +13,6 @@ use futures_util::{SinkExt, StreamExt};
 use lazy_static::lazy_static;
 use log::debug;
 use tokio::{select, sync::Mutex};
-use uuid::Uuid;
 use wisp_mux::{
 	extensions::{
 		AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder, ProtocolExtensionListExt,
@@ -22,14 +24,15 @@ use wisp_mux::{
 };
 
 use crate::{
+	registry::ClientEntry,
 	transport::WispTransport,
 	upstream::{ConnectError, Upstream, UpstreamKind},
-	CLIENTS, CONFIG,
+	CONFIG,
 };
 
 struct WispnetClient {
 	mux: ClientMux,
-	id: String,
+	client: Arc<ClientEntry>,
 	private: bool,
 }
 
@@ -145,7 +148,7 @@ pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<Upstrea
 		resolved: packet,
 		kind: UpstreamKind::Wispnet {
 			stream,
-			server: server.id.clone(),
+			server: server.client.clone(),
 		},
 	})
 }
@@ -170,9 +173,6 @@ async fn copy_wisp(
 pub async fn handle_stream(
 	mux: MuxStream,
 	wisp: MuxStream,
-	mux_id: String,
-	uuid: Uuid,
-	resolved_stream: ConnectPacket,
 	#[cfg(feature = "speed-limit")] read_limit: async_speed_limit::Limiter<
 		async_speed_limit::clock::StandardClock,
 	>,
@@ -180,14 +180,6 @@ pub async fn handle_stream(
 		async_speed_limit::clock::StandardClock,
 	>,
 ) {
-	if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
-		client
-			.0
-			.lock()
-			.await
-			.insert(uuid, (resolved_stream.clone(), resolved_stream));
-	}
-
 	let mut closer = mux.get_close_handle();
 
 	let (muxread, muxwrite) = mux.into_split();
@@ -200,13 +192,11 @@ pub async fn handle_stream(
 	let _ = closer
 		.close(closer.get_close_reason().unwrap_or(CloseReason::Unknown))
 		.await;
-
-	if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
-		client.0.lock().await.remove(&uuid);
-	}
 }
 
-pub async fn handle_wispnet(stream: WispTransport, id: String) -> Result<()> {
+pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> Result<()> {
+	client.attach_user(None);
+
 	let net_id = WISPNET_IDS.fetch_add(1, Ordering::SeqCst);
 
 	let extensions = vec![WispnetServerProtocolExtensionBuilder(net_id).into()];
@@ -232,14 +222,14 @@ pub async fn handle_wispnet(stream: WispTransport, id: String) -> Result<()> {
 		net_id,
 		WispnetClient {
 			mux,
-			id: id.clone(),
+			client: client.clone(),
 			private: is_private,
 		},
 	);
 
 	// probably the only time someone would do this
 	let ret = fut.await;
-	debug!("wispnet client id {:?} multiplexor result {:?}", id, ret);
+	debug!("wispnet client {} multiplexor result {:?}", client.id, ret);
 
 	WISPNET_SERVERS.lock().await.remove(&net_id);
 
