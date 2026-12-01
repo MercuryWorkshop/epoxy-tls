@@ -1,4 +1,5 @@
 #![doc(html_no_source)]
+#![feature(ip)]
 #![deny(clippy::todo)]
 #![allow(unexpected_cfgs)]
 
@@ -41,6 +42,8 @@ mod stream;
 #[doc(hidden)]
 mod upgrade;
 #[doc(hidden)]
+mod upstream;
+#[doc(hidden)]
 mod util_chain;
 #[doc(hidden)]
 mod util_map_err;
@@ -82,7 +85,12 @@ impl Resolver {
 
 lazy_static! {
 	#[doc(hidden)]
-	pub static ref CLI: Cli = Cli::parse();
+	pub static ref CLI: Cli = if cfg!(test) {
+		// the test harness's own arguments would not parse
+		Cli::parse_from(["epoxy-server"])
+	} else {
+		Cli::parse()
+	};
 	#[doc(hidden)]
 	pub static ref CONFIG: Config = {
 		if let Some(path) = &CLI.config {
