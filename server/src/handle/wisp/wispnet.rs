@@ -185,7 +185,7 @@ pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> 
 
 	// probably the only time someone would do this
 	let ret = fut.await;
-	debug!("wispnet client {} multiplexor result {:?}", client.id, ret);
+	debug!("wispnet client {} multiplexor result {ret:?}", client.id);
 
 	WISPNET_SERVERS.lock().await.remove(&net_id);
 

@@ -113,8 +113,8 @@ pub static RESOLVER: LazyLock<Resolver> = LazyLock::new(|| {
 	if CONFIG.stream.dns_servers.is_empty() {
 		match TokioResolver::builder_tokio() {
 			Ok(builder) => Resolver::Hickory(builder.build().unwrap()),
-			Err(_) => {
-				warn!("unable to read system dns configuration. using system dns resolver with no caching");
+			Err(err) => {
+				warn!("unable to read system dns configuration. using system dns resolver with no caching {err:?}");
 				Resolver::System
 			}
 		}
@@ -279,15 +279,15 @@ async fn listen_stats_cli() {
 	let mut sig = signal(SignalKind::user_defined1()).unwrap();
 	while sig.recv().await.is_some() {
 		match generate_stats() {
-			Ok(stats) => info!("Stats:\n{}", stats),
-			Err(err) => error!("error while creating stats {:?}", err),
+			Ok(stats) => info!("Stats:\n{stats}"),
+			Err(err) => error!("error while creating stats {err:?}"),
 		}
 	}
 }
 
 #[doc(hidden)]
 async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
-	info!("stats server listening on {:?}", bind_addr);
+	info!("stats server listening on {bind_addr:?}");
 	let listener = ServerListener::new(&bind_addr)
 		.await
 		.with_context(|| format!("failed to bind to address {} for stats server", bind_addr.1))?;
