@@ -23,7 +23,6 @@ hickory-resolver = "0.26.1"
 http-body-util = "0.1.2"
 hyper = { version = "1.4.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.7", features = ["tokio"] }
-lazy_static = "1.5.0"
 libc = { version = "0.2.158", optional = true }
 log = { version = "0.4.22", features = ["serde", "std"] }
 nix = { version = "0.31.3", features = ["term"] }

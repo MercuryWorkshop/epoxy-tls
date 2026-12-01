@@ -683,7 +683,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "lazy_static",
  "libc",
  "log",
  "nix",

@@ -3,14 +3,13 @@ use std::{
 	net::{IpAddr, SocketAddr, ToSocketAddrs},
 	ops::RangeInclusive,
 	path::PathBuf,
-	sync::Arc,
+	sync::{Arc, LazyLock},
 	time::Duration,
 };
 
 use anyhow::bail;
 use cfg_if::cfg_if;
 use clap::{Parser, ValueEnum};
-use lazy_static::lazy_static;
 use log::LevelFilter;
 use regex::RegexSet;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
@@ -321,36 +320,37 @@ struct ConfigCache {
 	pub socks5_server: Option<SocketAddr>,
 }
 
-lazy_static! {
-	#[doc(hidden)]
-	static ref CONFIG_CACHE: ConfigCache = {
-		ConfigCache {
-			allowed_ports: CONFIG
-				.stream
-				.allow_ports
-				.iter()
-				.map(|x| x[0]..=x[1])
-				.collect(),
-			blocked_ports: CONFIG
-				.stream
-				.block_ports
-				.iter()
-				.map(|x| x[0]..=x[1])
-				.collect(),
+#[doc(hidden)]
+static CONFIG_CACHE: LazyLock<ConfigCache> = LazyLock::new(|| ConfigCache {
+	allowed_ports: CONFIG
+		.stream
+		.allow_ports
+		.iter()
+		.map(|x| x[0]..=x[1])
+		.collect(),
+	blocked_ports: CONFIG
+		.stream
+		.block_ports
+		.iter()
+		.map(|x| x[0]..=x[1])
+		.collect(),
 
-			allowed_hosts: RegexSet::new(&CONFIG.stream.allow_hosts).unwrap(),
-			blocked_hosts: RegexSet::new(&CONFIG.stream.block_hosts).unwrap(),
+	allowed_hosts: RegexSet::new(&CONFIG.stream.allow_hosts).unwrap(),
+	blocked_hosts: RegexSet::new(&CONFIG.stream.block_hosts).unwrap(),
 
-			allowed_tcp_hosts: RegexSet::new(&CONFIG.stream.allow_tcp_hosts).unwrap(),
-			blocked_tcp_hosts: RegexSet::new(&CONFIG.stream.block_tcp_hosts).unwrap(),
+	allowed_tcp_hosts: RegexSet::new(&CONFIG.stream.allow_tcp_hosts).unwrap(),
+	blocked_tcp_hosts: RegexSet::new(&CONFIG.stream.block_tcp_hosts).unwrap(),
 
-			allowed_udp_hosts: RegexSet::new(&CONFIG.stream.allow_udp_hosts).unwrap(),
-			blocked_udp_hosts: RegexSet::new(&CONFIG.stream.block_udp_hosts).unwrap(),
+	allowed_udp_hosts: RegexSet::new(&CONFIG.stream.allow_udp_hosts).unwrap(),
+	blocked_udp_hosts: RegexSet::new(&CONFIG.stream.block_udp_hosts).unwrap(),
 
-			socks5_server: CONFIG.stream.socks5_server.as_ref().map(|x| x.to_socket_addrs().expect("failed to resolve socks5 server").next().expect("failed to resolve socks5 server")),
-		}
-	};
-}
+	socks5_server: CONFIG.stream.socks5_server.as_ref().map(|x| {
+		x.to_socket_addrs()
+			.expect("failed to resolve socks5 server")
+			.next()
+			.expect("failed to resolve socks5 server")
+	}),
+});
 
 #[doc(hidden)]
 pub async fn validate_config_cache() {

@@ -2,7 +2,7 @@ use std::{
 	collections::HashMap,
 	sync::{
 		atomic::{AtomicU32, Ordering},
-		Arc,
+		Arc, LazyLock,
 	},
 };
 
@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::SinkExt;
-use lazy_static::lazy_static;
 use log::debug;
 use tokio::sync::Mutex;
 use wisp_mux::{
@@ -35,10 +34,9 @@ struct WispnetClient {
 	private: bool,
 }
 
-lazy_static! {
-	static ref WISPNET_SERVERS: Mutex<HashMap<u32, WispnetClient>> = Mutex::new(HashMap::new());
-	static ref WISPNET_IDS: AtomicU32 = AtomicU32::new(0);
-}
+static WISPNET_SERVERS: LazyLock<Mutex<HashMap<u32, WispnetClient>>> =
+	LazyLock::new(|| Mutex::new(HashMap::new()));
+static WISPNET_IDS: AtomicU32 = AtomicU32::new(0);
 
 // payload:
 // client (acting like wisp server) sends a bool saying if it wants to be private or not

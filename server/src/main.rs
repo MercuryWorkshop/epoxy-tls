@@ -3,7 +3,7 @@
 #![deny(clippy::todo)]
 #![allow(unexpected_cfgs)]
 
-use std::{fs::read_to_string, future::Future, net::IpAddr, pin::Pin};
+use std::{fs::read_to_string, future::Future, net::IpAddr, pin::Pin, sync::LazyLock};
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
@@ -15,7 +15,6 @@ use hickory_resolver::{
 	net::runtime::TokioRuntimeProvider,
 	TokioResolver,
 };
-use lazy_static::lazy_static;
 use listener::{PeerAddr, ServerListener, ServerStream};
 use log::{debug, error, info, trace, warn};
 use route::{route_stats, RouteResult, Routed};
@@ -84,54 +83,62 @@ impl Resolver {
 	}
 }
 
-lazy_static! {
-	#[doc(hidden)]
-	pub static ref CLI: Cli = if cfg!(test) {
+#[doc(hidden)]
+pub static CLI: LazyLock<Cli> = LazyLock::new(|| {
+	if cfg!(test) {
 		// the test harness's own arguments would not parse
 		Cli::parse_from(["epoxy-server"])
 	} else {
 		Cli::parse()
-	};
-	#[doc(hidden)]
-	pub static ref CONFIG: Config = {
-		if let Some(path) = &CLI.config {
-			Config::de(
-				&read_to_string(path)
-					.context("failed to read config")
-					.unwrap(),
-			)
-			.context("failed to parse config")
-			.unwrap()
-		} else {
-			Config::default()
-		}
-	};
-	#[doc(hidden)]
-	pub static ref RESOLVER: Resolver = {
-		if CONFIG.stream.dns_servers.is_empty() {
-			match TokioResolver::builder_tokio() {
-				Ok(builder) => Resolver::Hickory(builder.build().unwrap()),
-				Err(_) => {
-					warn!("unable to read system dns configuration. using system dns resolver with no caching");
-					Resolver::System
-				}
+	}
+});
+
+#[doc(hidden)]
+pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
+	if let Some(path) = &CLI.config {
+		Config::de(
+			&read_to_string(path)
+				.context("failed to read config")
+				.unwrap(),
+		)
+		.context("failed to parse config")
+		.unwrap()
+	} else {
+		Config::default()
+	}
+});
+
+#[doc(hidden)]
+pub static RESOLVER: LazyLock<Resolver> = LazyLock::new(|| {
+	if CONFIG.stream.dns_servers.is_empty() {
+		match TokioResolver::builder_tokio() {
+			Ok(builder) => Resolver::Hickory(builder.build().unwrap()),
+			Err(_) => {
+				warn!("unable to read system dns configuration. using system dns resolver with no caching");
+				Resolver::System
 			}
-		} else {
-			Resolver::Hickory(
-				TokioResolver::builder_with_config(
-					ResolverConfig::from_parts(
-						None,
-						Vec::new(),
-						CONFIG.stream.dns_servers.iter().copied().map(NameServerConfig::udp_and_tcp).collect()
-					),
-					TokioRuntimeProvider::default(),
-				)
-				.build()
-				.unwrap()
-			)
 		}
-	};
-}
+	} else {
+		Resolver::Hickory(
+			TokioResolver::builder_with_config(
+				ResolverConfig::from_parts(
+					None,
+					Vec::new(),
+					CONFIG
+						.stream
+						.dns_servers
+						.iter()
+						.copied()
+						.map(NameServerConfig::udp_and_tcp)
+						.collect(),
+				),
+				TokioRuntimeProvider::default(),
+			)
+			.build()
+			.unwrap(),
+		)
+	}
+});
 
 #[doc(hidden)]
 #[global_allocator]
