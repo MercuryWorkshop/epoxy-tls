@@ -7,7 +7,7 @@ use tokio_websockets::{Message, WebSocketStream};
 
 use crate::WispError;
 
-use super::{Payload, Transport};
+use super::Payload;
 
 #[pin_project]
 pub struct TokioWebsocketsTransport<S: AsyncRead + AsyncWrite + Unpin>(
@@ -105,5 +105,3 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<Message> for TokioWebsocketsTranspo
 		self.0.poll_close_unpin(cx)
 	}
 }
-
-impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for TokioWebsocketsTransport<S> {}

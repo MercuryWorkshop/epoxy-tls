@@ -28,7 +28,7 @@ use wisp_mux::{
 use wispnet::route_wispnet;
 
 use crate::{
-	route::WispResult,
+	transport::WispTransport,
 	stream::{ClientStream, ResolvedPacket},
 	CLIENTS, CONFIG,
 };
@@ -326,7 +326,7 @@ async fn handle_stream(
 	}
 }
 
-pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow::Result<()> {
+pub async fn handle_wisp(stream: WispTransport, is_v2: bool, id: String) -> anyhow::Result<()> {
 	cfg_if! {
 		if #[cfg(feature = "twisp")] {
 			let twisp_map = twisp::new_map();

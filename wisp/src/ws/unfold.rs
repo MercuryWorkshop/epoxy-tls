@@ -10,7 +10,7 @@ use futures::{Sink, Stream};
 
 use crate::WispError;
 
-use super::{Payload, Transport};
+use super::Payload;
 
 /// Create a transport from asynchronous read and write state transitions.
 pub fn async_iterator_transport<
@@ -259,38 +259,4 @@ where
 			Poll::Pending
 		}
 	}
-}
-
-impl<ReadState, ReadFunc, ReadFut, WriteState, WriteFunc, WriteFut, CloseState, CloseFunc, CloseFut>
-	Transport
-	for AsyncIteratorTransport<
-		ReadState,
-		ReadFunc,
-		ReadFut,
-		WriteState,
-		WriteFunc,
-		WriteFut,
-		CloseState,
-		CloseFunc,
-		CloseFut,
-	>
-where
-	ReadFunc: FnMut(ReadState) -> ReadFut,
-	ReadFut: Future<Output = Result<Option<(Payload, ReadState)>, WispError>>,
-	WriteFunc: FnMut(WriteState, Payload) -> WriteFut,
-	WriteFut: Future<Output = Result<WriteState, WispError>>,
-	CloseFunc: FnMut(CloseState) -> CloseFut,
-	CloseFut: Future<Output = Result<(), WispError>>,
-	AsyncIteratorTransport<
-		ReadState,
-		ReadFunc,
-		ReadFut,
-		WriteState,
-		WriteFunc,
-		WriteFut,
-		CloseState,
-		CloseFunc,
-		CloseFut,
-	>: Send + Unpin + 'static,
-{
 }

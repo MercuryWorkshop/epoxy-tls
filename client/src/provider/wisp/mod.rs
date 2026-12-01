@@ -12,7 +12,7 @@ use futures::{
 use js_sys::{Array, Function};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use wisp_mux::{packet::StreamType, ws::Transport, ClientMux, MuxOptions, WispError};
+use wisp_mux::{packet::StreamType, ClientMux, MuxOptions, WispError};
 
 use crate::{
 	client::ws_protocol,
@@ -70,8 +70,6 @@ impl Sink<Bytes> for WispProviderTransport {
 		self.1.as_mut().poll_close_unpin(cx)
 	}
 }
-
-impl Transport for WispProviderTransport {}
 
 pub struct WispProviderReq {
 	pub server: String,

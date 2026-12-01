@@ -12,8 +12,8 @@ use anyhow::Context;
 use rustls_pemfile::{certs, private_key};
 use tokio::{
 	fs::{remove_file, try_exists, File},
-	io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
-	net::{tcp, unix, TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream},
+	io::{AsyncBufRead, AsyncRead, AsyncWrite},
+	net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream},
 };
 use tokio_rustls::{rustls, server::TlsStream, TlsAcceptor};
 use uuid::Uuid;
@@ -165,10 +165,6 @@ impl<A, B> Duplex<A, B> {
 	pub fn new(a: A, b: B) -> Self {
 		Self(a, b)
 	}
-
-	pub fn into_split(self) -> (A, B) {
-		(self.0, self.1)
-	}
 }
 
 impl<A: AsyncRead + Unpin, B: Unpin> AsyncRead for Duplex<A, B> {
@@ -232,52 +228,6 @@ impl<A: Unpin, B: AsyncWrite + Unpin> AsyncWrite for Duplex<A, B> {
 
 pub type ServerStream =
 	Quintet<TcpStream, TlsStream<TcpStream>, UnixStream, TlsStream<UnixStream>, Duplex<File, File>>;
-pub type ServerStreamRead = Quintet<
-	tcp::OwnedReadHalf,
-	ReadHalf<TlsStream<TcpStream>>,
-	unix::OwnedReadHalf,
-	ReadHalf<TlsStream<UnixStream>>,
-	File,
->;
-pub type ServerStreamWrite = Quintet<
-	tcp::OwnedWriteHalf,
-	WriteHalf<TlsStream<TcpStream>>,
-	unix::OwnedWriteHalf,
-	WriteHalf<TlsStream<UnixStream>>,
-	File,
->;
-
-pub trait ServerStreamExt {
-	fn split(self) -> (ServerStreamRead, ServerStreamWrite);
-}
-
-impl ServerStreamExt for ServerStream {
-	fn split(self) -> (ServerStreamRead, ServerStreamWrite) {
-		match self {
-			Self::One(x) => {
-				let (r, w) = x.into_split();
-				(Quintet::One(r), Quintet::One(w))
-			}
-			Self::Two(x) => {
-				let (r, w) = tokio::io::split(x);
-				(Quintet::Two(r), Quintet::Two(w))
-			}
-			Self::Three(x) => {
-				let (r, w) = x.into_split();
-				(Quintet::Three(r), Quintet::Three(w))
-			}
-			Self::Four(x) => {
-				let (r, w) = tokio::io::split(x);
-				(Quintet::Four(r), Quintet::Four(w))
-			}
-			Self::Five(x) => {
-				let (r, w) = x.into_split();
-				(Quintet::Five(r), Quintet::Five(w))
-			}
-		}
-	}
-}
-
 pub enum ServerListener {
 	Tcp(TcpListener),
 	TlsTcp(TcpListener, TlsAcceptor),

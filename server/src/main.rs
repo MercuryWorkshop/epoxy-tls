@@ -44,9 +44,9 @@ mod upgrade;
 #[doc(hidden)]
 mod upstream;
 #[doc(hidden)]
-mod util_chain;
+mod transport;
 #[doc(hidden)]
-mod util_map_err;
+mod util_chain;
 
 #[doc(hidden)]
 type Client = (Mutex<HashMap<Uuid, (ConnectPacket, ConnectPacket)>>, String);

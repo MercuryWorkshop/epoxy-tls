@@ -7,7 +7,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 use crate::WispError;
 
-use super::{Payload, Transport};
+use super::Payload;
 
 #[pin_project]
 pub struct TokioTungsteniteTransport<S: AsyncRead + AsyncWrite + Unpin>(
@@ -76,9 +76,4 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<Payload> for TokioTungsteniteTransp
 	) -> Poll<Result<(), Self::Error>> {
 		self.project().0.poll_flush(cx).map_err(map_err)
 	}
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport
-	for TokioTungsteniteTransport<S>
-{
 }

@@ -57,12 +57,23 @@ impl Deref for PayloadRef<'_> {
 pub type Payload = Bytes;
 pub type PayloadMut = BytesMut;
 
+/// A message-oriented transport the multiplexor can run over. Implemented for every type with
+/// the right `Stream` and `Sink` impls.
 pub trait Transport:
 	Stream<Item = Result<Payload, WispError>>
 	+ Sink<Payload, Error = WispError>
 	+ Send
 	+ Unpin
 	+ 'static
+{
+}
+
+impl<T> Transport for T where
+	T: Stream<Item = Result<Payload, WispError>>
+		+ Sink<Payload, Error = WispError>
+		+ Send
+		+ Unpin
+		+ 'static
 {
 }
 

@@ -21,7 +21,7 @@ use wisp_mux::{
 	ClientMux, MuxOptions, Role, WispError, WispV2Handshake,
 };
 
-use crate::{route::WispResult, stream::ClientStream, CLIENTS, CONFIG};
+use crate::{stream::ClientStream, transport::WispTransport, CLIENTS, CONFIG};
 
 struct WispnetClient {
 	mux: ClientMux,
@@ -198,7 +198,7 @@ pub async fn handle_stream(
 	}
 }
 
-pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
+pub async fn handle_wispnet(stream: WispTransport, id: String) -> Result<()> {
 	let net_id = WISPNET_IDS.fetch_add(1, Ordering::SeqCst);
 
 	let extensions = vec![WispnetServerProtocolExtensionBuilder(net_id).into()];
