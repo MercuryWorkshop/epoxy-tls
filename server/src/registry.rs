@@ -15,6 +15,7 @@ use uuid::Uuid;
 use wisp_mux::packet::ConnectPacket;
 
 use crate::{
+	limit::{Dir, Lane},
 	listener::PeerAddr,
 	upstream::{Upstream, UpstreamKind},
 	user::{self, UserHandle},
@@ -212,6 +213,23 @@ pub struct StreamHandle {
 impl StreamHandle {
 	pub fn id(&self) -> Uuid {
 		self.id
+	}
+
+	/// Counters and limits for each direction, limited by the opening client's user.
+	pub fn lanes(&self) -> (Lane, Lane) {
+		let limits = self.owner.user().map(|x| &x.limits);
+		(
+			Lane::new(
+				self.entry.clone(),
+				Dir::Up,
+				limits.and_then(|x| x.up.clone()),
+			),
+			Lane::new(
+				self.entry.clone(),
+				Dir::Down,
+				limits.and_then(|x| x.down.clone()),
+			),
+		)
 	}
 
 	pub fn entry(&self) -> &Arc<StreamEntry> {

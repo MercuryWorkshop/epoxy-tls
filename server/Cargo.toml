@@ -8,7 +8,6 @@ workspace = true
 
 [dependencies]
 anyhow = "1.0.86"
-async-speed-limit = { version = "0.4.2", optional = true, features = ["tokio"] }
 async-trait = "0.1.81"
 base64 = "0.22.1"
 bytes = "1.7.1"
@@ -55,7 +54,6 @@ yaml = ["dep:serde_yaml"]
 toml = ["dep:toml"]
 
 twisp = ["dep:pty-process", "dep:libc", "dep:shell-words"]
-speed-limit = ["dep:async-speed-limit"]
 tokio-console = ["dep:console-subscriber"]
 
 [dev-dependencies]

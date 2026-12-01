@@ -9,16 +9,15 @@ use std::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use lazy_static::lazy_static;
 use log::debug;
-use tokio::{select, sync::Mutex};
+use tokio::sync::Mutex;
 use wisp_mux::{
 	extensions::{
 		AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder, ProtocolExtensionListExt,
 	},
 	packet::{CloseReason, ConnectPacket},
-	stream::{MuxStream, MuxStreamRead, MuxStreamWrite},
 	ws::Transport,
 	ClientMux, MuxOptions, Role, WispError, WispV2Handshake,
 };
@@ -151,47 +150,6 @@ pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<Upstrea
 			server: server.client.clone(),
 		},
 	})
-}
-
-async fn copy_wisp(
-	mut rx: MuxStreamRead,
-	mut tx: MuxStreamWrite,
-	#[cfg(feature = "speed-limit")] limiter: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-) -> Result<()> {
-	while let Some(data) = rx.next().await {
-		let data = data?;
-
-		#[cfg(feature = "speed-limit")]
-		limiter.consume(data.len()).await;
-		tx.send(data).await?;
-	}
-	Ok(())
-}
-
-pub async fn handle_stream(
-	mux: MuxStream,
-	wisp: MuxStream,
-	#[cfg(feature = "speed-limit")] read_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-	#[cfg(feature = "speed-limit")] write_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-) {
-	let mut closer = mux.get_close_handle();
-
-	let (muxread, muxwrite) = mux.into_split();
-	let (wispread, wispwrite) = wisp.into_split();
-	let _ = select! {
-		x = copy_wisp(muxread, wispwrite, #[cfg(feature = "speed-limit")] write_limit) => x,
-		x = copy_wisp(wispread, muxwrite, #[cfg(feature = "speed-limit")] read_limit) => x,
-	};
-
-	let _ = closer
-		.close(closer.get_close_reason().unwrap_or(CloseReason::Unknown))
-		.await;
 }
 
 pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> Result<()> {

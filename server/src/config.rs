@@ -13,7 +13,7 @@ use clap::{Parser, ValueEnum};
 use lazy_static::lazy_static;
 use log::LevelFilter;
 use regex::RegexSet;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use wisp_mux::{
 	extensions::{
 		cert::{CertAuthProtocolExtension, CertAuthProtocolExtensionBuilder},
@@ -163,6 +163,27 @@ pub enum ProtocolExtensionAuth {
 	Certificate,
 }
 
+/// Accepts integers, and floats as older configs wrote them (`inf` meaning no limit).
+#[doc(hidden)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn de_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum Limit {
+		Int(u64),
+		Float(f64),
+	}
+
+	Ok(match Option::<Limit>::deserialize(deserializer)? {
+		Some(Limit::Int(0)) => return Err(D::Error::custom("limit must be positive")),
+		Some(Limit::Int(x)) => Some(x),
+		Some(Limit::Float(x)) if x.is_infinite() && x > 0.0 => None,
+		Some(Limit::Float(x)) if x >= 1.0 => Some(x.round() as u64),
+		Some(Limit::Float(_)) => return Err(D::Error::custom("limit must be positive")),
+		None => None,
+	})
+}
+
 #[doc(hidden)]
 fn default_motd() -> String {
 	format!("epoxy_server ({VERSION_STRING})")
@@ -193,12 +214,14 @@ pub struct WispConfig {
 	/// Handshake timeout length in seconds
 	pub handshake_timeout: Option<u64>,
 
-	#[cfg(feature = "speed-limit")]
-	/// Read limit in bytes/second for all streams in a wisp connection.
-	pub read_limit: f64,
-	#[cfg(feature = "speed-limit")]
-	/// Write limit in bytes/second for all streams in a wisp connection.
-	pub write_limit: f64,
+	/// Download limit (upstream → client) in bytes/second, shared by all wisp and wsproxy
+	/// streams of a user. Users are password-extension users, else client IPs, else single
+	/// clients. Unset for no limit.
+	#[serde(deserialize_with = "de_limit", skip_serializing_if = "Option::is_none")]
+	pub read_limit: Option<u64>,
+	/// Upload limit (client → upstream) in bytes/second, shared like `read_limit`.
+	#[serde(deserialize_with = "de_limit", skip_serializing_if = "Option::is_none")]
+	pub write_limit: Option<u64>,
 
 	#[serde(skip_serializing_if = "HashMap::is_empty")]
 	/// Wisp version 2 password authentication extension username/passwords.
@@ -393,10 +416,8 @@ impl Default for WispConfig {
 
 			handshake_timeout: None,
 
-			#[cfg(feature = "speed-limit")]
-			read_limit: f64::INFINITY,
-			#[cfg(feature = "speed-limit")]
-			write_limit: f64::INFINITY,
+			read_limit: None,
+			write_limit: None,
 
 			wisp_v2: true,
 			extensions: vec![ProtocolExtension::Udp, ProtocolExtension::Motd],

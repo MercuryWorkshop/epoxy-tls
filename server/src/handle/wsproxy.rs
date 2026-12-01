@@ -1,18 +1,23 @@
-use std::{str::FromStr, sync::Arc};
+//! Legacy wsproxy: one websocket per TCP/UDP connection, target in the URL path.
 
-use futures_util::{SinkExt, StreamExt};
-use log::debug;
-use tokio::{
-	io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-	select,
+use std::{future::ready, sync::Arc};
+
+use bytes::Bytes;
+use futures_util::{
+	stream::{SplitSink, SplitStream},
+	Sink, SinkExt, Stream, StreamExt, TryStreamExt,
 };
-use tokio_websockets::CloseCode;
-use wisp_mux::packet::{CloseReason, ConnectPacket, StreamType};
+use log::debug;
+use tokio::io::{AsyncBufRead, AsyncWrite};
+use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
+use tokio_websockets::{CloseCode, Message};
+use wisp_mux::packet::{ConnectPacket, StreamType};
 
 use crate::{
-	stream::{WebSocketFrame, WebSocketStreamWrapper},
+	forward::{forward, ForwardEnd, Frontend},
 	registry::ClientEntry,
-	upstream::{self, ConnectError, UpstreamKind},
+	transport::WsStream,
+	upstream::{self, ConnectError},
 	CONFIG,
 };
 
@@ -33,63 +38,147 @@ impl ConnectError {
 	}
 }
 
-// TODO rewrite this whole thing
-//      isn't even cancel safe i think
-#[allow(clippy::too_many_lines)]
-pub async fn handle_wsproxy(
-	mut ws: WebSocketStreamWrapper,
-	client: Arc<ClientEntry>,
-	path: String,
-	udp: bool,
-) -> anyhow::Result<()> {
-	client.attach_user(None);
+/// Close reasons are limited to 123 bytes; longer ones would panic.
+fn truncate_reason(reason: &str) -> &str {
+	let mut end = reason.len().min(123);
+	while !reason.is_char_boundary(end) {
+		end -= 1;
+	}
+	&reason[..end]
+}
 
-	if udp && !CONFIG.stream.allow_wsproxy_udp {
-		let _ = ws
-			.close(CloseCode::POLICY_VIOLATION, "udp is blocked")
-			.await;
-		return Ok(());
+/// A websocket as the client side of a forward.
+struct WsFrontend {
+	tx: SplitSink<WsStream, Message>,
+	rx: SplitStream<WsStream>,
+}
+
+impl WsFrontend {
+	fn new(ws: WsStream) -> Self {
+		let (tx, rx) = ws.split();
+		Self { tx, rx }
 	}
 
-	let Some(vec) = path
-		.split('/')
-		.next_back()
-		.map(|x| x.split(':').collect::<Vec<_>>())
-	else {
-		let _ = ws.close(CloseCode::POLICY_VIOLATION, "invalid path").await;
-		return Ok(());
-	};
-	let Some(host) = vec.first().map(ToString::to_string) else {
-		let _ = ws.close(CloseCode::POLICY_VIOLATION, "invalid host").await;
-		return Ok(());
-	};
-	let Some(port) = vec.get(1).and_then(|x| FromStr::from_str(x).ok()) else {
-		let _ = ws.close(CloseCode::POLICY_VIOLATION, "invalid port").await;
-		return Ok(());
-	};
+	async fn close(mut self, code: CloseCode, reason: &str) {
+		let _ = self
+			.tx
+			.send(Message::close(Some(code), truncate_reason(reason)))
+			.await;
+		let _ = self.tx.close().await;
+	}
 
-	let connect = ConnectPacket {
+	/// Binary and text frames as data; a close frame ends the stream.
+	fn data(
+		rx: &mut SplitStream<WsStream>,
+	) -> impl Stream<Item = anyhow::Result<Bytes>> + Send + Unpin + '_ {
+		rx.map_err(anyhow::Error::from)
+			.try_take_while(|msg| ready(Ok(!msg.is_close())))
+			.try_filter_map(|msg| {
+				ready(Ok(
+					(msg.is_binary() || msg.is_text()).then(|| Bytes::from(msg.into_payload()))
+				))
+			})
+	}
+
+	fn sink(
+		tx: &mut SplitSink<WsStream, Message>,
+	) -> impl Sink<Bytes, Error = anyhow::Error> + Send + Unpin + '_ {
+		tx.with(|data: Bytes| ready(Ok::<_, anyhow::Error>(Message::binary(data))))
+	}
+}
+
+impl Frontend for WsFrontend {
+	fn bytes(
+		&mut self,
+	) -> (
+		impl AsyncBufRead + Send + Unpin + '_,
+		impl AsyncWrite + Send + Unpin + '_,
+	) {
+		(
+			StreamReader::new(Self::data(&mut self.rx).map_err(std::io::Error::other)),
+			SinkWriter::new(CopyToBytes::new(
+				Self::sink(&mut self.tx).sink_map_err(std::io::Error::other),
+			)),
+		)
+	}
+
+	fn messages(
+		&mut self,
+	) -> (
+		impl Stream<Item = anyhow::Result<Bytes>> + Send + Unpin + '_,
+		impl Sink<Bytes, Error = anyhow::Error> + Send + Unpin + '_,
+	) {
+		(Self::data(&mut self.rx), Self::sink(&mut self.tx))
+	}
+
+	async fn finish(self, end: ForwardEnd) {
+		let reason = match end {
+			ForwardEnd::Failed(err) => err.to_string(),
+			ForwardEnd::Done | ForwardEnd::Closed(_) => String::new(),
+		};
+		self.close(CloseCode::NORMAL_CLOSURE, &reason).await;
+	}
+}
+
+/// `.../host:port` → connect packet.
+fn parse_target(path: &str, udp: bool) -> Result<ConnectPacket, &'static str> {
+	let target = path.rsplit('/').next().ok_or("invalid path")?;
+	let mut parts = target.split(':');
+	let host = parts
+		.next()
+		.filter(|x| !x.is_empty())
+		.ok_or("invalid host")?;
+	let port = parts
+		.next()
+		.and_then(|x| x.parse().ok())
+		.ok_or("invalid port")?;
+
+	Ok(ConnectPacket {
 		stream_type: if udp {
 			StreamType::Udp
 		} else {
 			StreamType::Tcp
 		},
-		host,
+		host: host.to_string(),
 		port,
-	};
+	})
+}
 
-	let requested = connect.clone();
-	let upstream = match upstream::connect(connect).await {
-		Ok(upstream) => upstream,
-		Err(err) => {
-			debug!("failed to connect wsproxy client {}: {err}", client.id);
-			let (code, reason) = err.ws_close();
-			let _ = ws.close(code, reason).await;
+pub async fn handle_wsproxy(
+	ws: WsStream,
+	client: Arc<ClientEntry>,
+	path: String,
+	udp: bool,
+) -> anyhow::Result<()> {
+	client.attach_user(None);
+	let frontend = WsFrontend::new(ws);
+
+	if udp && !CONFIG.stream.allow_wsproxy_udp {
+		frontend
+			.close(CloseCode::POLICY_VIOLATION, "udp is blocked")
+			.await;
+		return Ok(());
+	}
+
+	let connect = match parse_target(&path, udp) {
+		Ok(connect) => connect,
+		Err(reason) => {
+			frontend.close(CloseCode::POLICY_VIOLATION, reason).await;
 			return Ok(());
 		}
 	};
 
-	let handle = client.open_stream(requested, &upstream);
+	let upstream = match upstream::connect(connect.clone()).await {
+		Ok(upstream) => upstream,
+		Err(err) => {
+			debug!("failed to connect wsproxy client {}: {err}", client.id);
+			let (code, reason) = err.ws_close();
+			frontend.close(code, reason).await;
+			return Ok(());
+		}
+	};
+
+	let handle = client.open_stream(connect, &upstream);
 	debug!(
 		"new wsproxy client {} connected: (stream {}) {:?} {:?}",
 		client.id,
@@ -98,117 +187,7 @@ pub async fn handle_wsproxy(
 		upstream.resolved
 	);
 
-	match upstream.kind {
-		UpstreamKind::Tcp(stream) => {
-			let mut stream = BufReader::new(stream);
-			let ret: anyhow::Result<()> = async {
-				loop {
-					select! {
-						x = ws.read() => {
-							match x.transpose()? {
-								Some(WebSocketFrame::Data(data)) => {
-									stream.write_all(&data).await?;
-								}
-								Some(WebSocketFrame::Close) => {
-									stream.shutdown().await?;
-								}
-								Some(WebSocketFrame::Ignore) => {}
-								None => break Ok(()),
-							}
-						}
-						x = stream.fill_buf() => {
-							let x = x?;
-							ws.write(x.to_vec()).await?;
-							let len = x.len();
-							stream.consume(len);
-						}
-					}
-				}
-			}
-			.await;
-			match ret {
-				Ok(()) => {
-					let _ = ws.close(CloseCode::NORMAL_CLOSURE, "").await;
-				}
-				Err(x) => {
-					let _ = ws.close(CloseCode::NORMAL_CLOSURE, &x.to_string()).await;
-				}
-			}
-		}
-		UpstreamKind::Udp(stream) => {
-			let ret: anyhow::Result<()> = async {
-				let mut data = vec![0u8; 65507];
-				loop {
-					select! {
-						x = ws.read() => {
-							match x.transpose()? {
-								Some(WebSocketFrame::Data(data)) => {
-									stream.send(&data).await?;
-								}
-								Some(WebSocketFrame::Close | WebSocketFrame::Ignore) => {}
-								None => break Ok(()),
-							}
-						}
-						size = stream.recv(&mut data) => {
-							ws.write(data[..size?].to_vec()).await?;
-						}
-					}
-				}
-			}
-			.await;
-			match ret {
-				Ok(()) => {
-					let _ = ws.close(CloseCode::NORMAL_CLOSURE, "").await;
-				}
-				Err(x) => {
-					let _ = ws.close(CloseCode::NORMAL_CLOSURE, &x.to_string()).await;
-				}
-			}
-		}
-		#[cfg(feature = "twisp")]
-		UpstreamKind::Pty(_, _) => {
-			let _ = ws
-				.close(CloseCode::POLICY_VIOLATION, "twisp is not supported")
-				.await;
-		}
-		UpstreamKind::Wispnet { mut stream, .. } => {
-			let ret: anyhow::Result<()> = async {
-				loop {
-					select! {
-						x = ws.read() => {
-							match x.transpose()? {
-								Some(WebSocketFrame::Data(data)) => {
-									stream.send(data.into()).await?;
-								}
-								Some(WebSocketFrame::Close) => {
-									stream.close(CloseReason::Voluntary).await?;
-								}
-								Some(WebSocketFrame::Ignore) => {}
-								None => break,
-							}
-						}
-						x = stream.next() => {
-							let Some(x) = x else {
-								break;
-							};
-							ws.write(x?).await?;
-						}
-					}
-				}
-				Ok(())
-			}
-			.await;
-
-			match ret {
-				Ok(()) => {
-					let _ = ws.close(CloseCode::NORMAL_CLOSURE, "").await;
-				}
-				Err(x) => {
-					let _ = ws.close(CloseCode::NORMAL_CLOSURE, &x.to_string()).await;
-				}
-			}
-		}
-	}
+	forward(upstream.kind, frontend, &handle).await;
 
 	debug!(
 		"wsproxy client {} disconnected (stream {})",
@@ -217,4 +196,33 @@ pub async fn handle_wsproxy(
 	);
 
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parse_targets() {
+		let packet = parse_target("/1.2.3.4:80", false).unwrap();
+		assert_eq!((packet.host.as_str(), packet.port), ("1.2.3.4", 80));
+		assert_eq!(packet.stream_type, StreamType::Tcp);
+
+		let packet = parse_target("/prefix/example.com:53", true).unwrap();
+		assert_eq!((packet.host.as_str(), packet.port), ("example.com", 53));
+		assert_eq!(packet.stream_type, StreamType::Udp);
+
+		assert_eq!(parse_target("/1.2.3.4", false).err(), Some("invalid port"));
+		assert_eq!(parse_target("/:80", false).err(), Some("invalid host"));
+		assert_eq!(parse_target("/h:notaport", false).err(), Some("invalid port"));
+	}
+
+	#[test]
+	fn close_reasons_fit() {
+		let long = "é".repeat(100);
+		let reason = truncate_reason(&long);
+		assert!(reason.len() <= 123);
+		assert!(reason.chars().all(|c| c == 'é'));
+		assert_eq!(truncate_reason("short"), "short");
+	}
 }

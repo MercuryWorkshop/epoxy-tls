@@ -10,6 +10,8 @@ use std::{
 
 use uuid::Uuid;
 
+use crate::{limit::Limiter, CONFIG};
+
 /// The key clients share limits under.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum UserId {
@@ -67,8 +69,27 @@ pub fn derive(
 	}
 }
 
+/// Limits shared by every stream of every client of a user.
+pub struct Limits {
+	/// Client → upstream.
+	pub up: Option<Arc<Limiter>>,
+	/// Upstream → client.
+	pub down: Option<Arc<Limiter>>,
+}
+
+impl Limits {
+	fn from_config() -> Self {
+		let limiter = |rate: Option<u64>| rate.map(|x| Arc::new(Limiter::new(x)));
+		Self {
+			up: limiter(CONFIG.wisp.write_limit),
+			down: limiter(CONFIG.wisp.read_limit),
+		}
+	}
+}
+
 pub struct UserEntry {
 	pub id: UserId,
+	pub limits: Limits,
 }
 
 struct Slot {
@@ -88,7 +109,10 @@ pub struct UserHandle(Arc<UserEntry>);
 pub fn acquire(id: UserId) -> UserHandle {
 	let mut users = users();
 	let slot = users.entry(id.clone()).or_insert_with(|| Slot {
-		user: Arc::new(UserEntry { id }),
+		user: Arc::new(UserEntry {
+			id,
+			limits: Limits::from_config(),
+		}),
 		clients: 0,
 	});
 	slot.clients += 1;
@@ -120,7 +144,7 @@ mod tests {
 	use super::*;
 
 	fn ip(s: &str) -> Option<IpAddr> {
-		Some(s.parse().unwrap())
+		s.parse().ok()
 	}
 
 	#[test]

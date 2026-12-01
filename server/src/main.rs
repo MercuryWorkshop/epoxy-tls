@@ -10,7 +10,6 @@ use clap::Parser;
 use config::{validate_config_cache, BindAddr, Cli, Config, RuntimeFlavor, StatsEndpoint};
 use futures_util::{future::select_all, FutureExt, TryFutureExt};
 use handle::{handle_wisp, handle_wsproxy, wisp::wispnet::handle_wispnet};
-use stream::WebSocketStreamWrapper;
 use hickory_resolver::{
 	config::{NameServerConfig, ResolverConfig},
 	net::runtime::TokioRuntimeProvider,
@@ -29,6 +28,8 @@ use tokio::{
 
 pub mod config;
 #[doc(hidden)]
+mod forward;
+#[doc(hidden)]
 mod handle;
 #[doc(hidden)]
 mod limit;
@@ -40,8 +41,6 @@ mod registry;
 mod route;
 #[doc(hidden)]
 mod stats;
-#[doc(hidden)]
-mod stream;
 #[doc(hidden)]
 mod upgrade;
 #[doc(hidden)]
@@ -348,7 +347,7 @@ async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
 		Routed::Wisp { transport, v2 } => Box::pin(handle_wisp(transport, v2, client)).await,
 		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, client)).await,
 		Routed::WsProxy { ws, path, udp } => {
-			Box::pin(handle_wsproxy(WebSocketStreamWrapper(ws), client, path, udp)).await
+			Box::pin(handle_wsproxy(ws, client, path, udp)).await
 		}
 	}
 }
