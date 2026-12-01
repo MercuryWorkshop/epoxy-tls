@@ -115,12 +115,15 @@ async fn create_mux(
 		opts.wisp, opts.packet_size, opts.tcp, opts.streams,
 	);
 
-	let transport = TokioWebsocketsTransport(
-		tokio_websockets::ClientBuilder::from_uri(opts.wisp.clone())
-			.connect()
-			.await?
-			.0,
-	);
+	let mut builder = tokio_websockets::ClientBuilder::from_uri(opts.wisp.clone());
+	if opts.wisp_v2 {
+		// servers only offer wisp v2 to clients that request a subprotocol
+		builder = builder.add_header(
+			hyper::header::SEC_WEBSOCKET_PROTOCOL,
+			hyper::header::HeaderValue::from_static("wisp-v2"),
+		)?;
+	}
+	let transport = TokioWebsocketsTransport(builder.connect().await?.0);
 
 	let mut extensions: Vec<AnyProtocolExtensionBuilder> = Vec::new();
 	let mut extension_ids: Vec<u8> = Vec::new();
