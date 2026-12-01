@@ -7,7 +7,7 @@ use std::sync::Arc;
 #[cfg(feature = "speed-limit")]
 use std::time::Duration;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use cfg_if::cfg_if;
 use event_listener::Event;
 use futures_util::{FutureExt, StreamExt};
@@ -25,11 +25,10 @@ use wisp_mux::{
 	stream::MuxStream,
 	MuxOptions, ServerMux,
 };
-use wispnet::route_wispnet;
 
 use crate::{
 	transport::WispTransport,
-	stream::{ClientStream, ResolvedPacket},
+	upstream::{self, ConnectError, Upstream, UpstreamKind},
 	CLIENTS, CONFIG,
 };
 
@@ -66,55 +65,19 @@ async fn copy_fast(
 	Ok(())
 }
 
-async fn resolve_stream(
-	connect: ConnectPacket,
-	muxstream: &mut MuxStream,
-) -> Option<(ConnectPacket, ConnectPacket, ClientStream)> {
-	let requested_stream = connect.clone();
-
-	let Ok(resolved) = ClientStream::resolve(connect).await else {
-		let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-		return None;
-	};
-	let (stream, resolved_stream) = match resolved {
-		ResolvedPacket::Valid(connect) => {
-			let resolved = connect.clone();
-			let Ok(stream) = ClientStream::connect(connect).await else {
-				let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-				return None;
-			};
-			(stream, resolved)
+impl ConnectError {
+	fn close_reason(&self) -> CloseReason {
+		match self {
+			Self::Blocked => CloseReason::ServerStreamBlockedAddress,
+			Self::Invalid => CloseReason::ServerStreamInvalidInfo,
+			Self::Unreachable | Self::Failed(_) => CloseReason::ServerStreamUnreachable,
 		}
-		ResolvedPacket::ValidWispnet(server, connect) => {
-			let resolved = connect.clone();
-			let Ok(stream) = route_wispnet(server, connect).await else {
-				let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-				return None;
-			};
-			(stream, resolved)
-		}
-		ResolvedPacket::NoResolvedAddrs => {
-			let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-			return None;
-		}
-		ResolvedPacket::Blocked => {
-			let _ = muxstream
-				.close(CloseReason::ServerStreamBlockedAddress)
-				.await;
-			return None;
-		}
-		ResolvedPacket::Invalid => {
-			let _ = muxstream.close(CloseReason::ServerStreamInvalidInfo).await;
-			return None;
-		}
-	};
-
-	Some((requested_stream, resolved_stream, stream))
+	}
 }
 
 async fn forward_stream(
-	mut muxstream: MuxStream,
-	stream: ClientStream,
+	muxstream: MuxStream,
+	stream: UpstreamKind,
 	resolved_stream: ConnectPacket,
 	uuid: Uuid,
 	#[cfg(feature = "twisp")] twisp_map: twisp::TwispMap,
@@ -126,7 +89,7 @@ async fn forward_stream(
 	>,
 ) {
 	match stream {
-		ClientStream::Tcp(stream) => {
+		UpstreamKind::Tcp(stream) => {
 			let mut closer = muxstream.get_close_handle();
 
 			let ret: anyhow::Result<()> = async {
@@ -152,7 +115,7 @@ async fn forward_stream(
 				}
 			}
 		}
-		ClientStream::Udp(stream) => {
+		UpstreamKind::Udp(stream) => {
 			let mut closer = muxstream.get_close_handle();
 			let (mut read, write) = muxstream.into_split();
 			let mut write = write.into_async_write().compat_write();
@@ -186,45 +149,8 @@ async fn forward_stream(
 				}
 			}
 		}
-		ClientStream::UdpSocks5(stream, target) => {
-			let mut closer = muxstream.get_close_handle();
-			let (mut read, write) = muxstream.into_split();
-			let mut write = write.into_async_write().compat_write();
-
-			let ret: anyhow::Result<()> = async move {
-				let mut data = vec![0u8; 65507];
-				loop {
-					select! {
-						size = stream.recv_from(&mut data) => {
-							let (size, new_target) = size?;
-							if new_target != target {
-								bail!("target changed while forwarding udp to {target} over socks5");
-							}
-							write.write_all(&data[..size]).await?;
-						}
-						data = read.next() => {
-							if let Some(data) = data.transpose()? {
-								stream.send_to(&data, target.clone()).await?;
-							} else {
-								break Ok(());
-							}
-						}
-					}
-				}
-			}
-			.await;
-
-			match ret {
-				Ok(()) => {
-					let _ = closer.close(CloseReason::Voluntary).await;
-				}
-				Err(_) => {
-					let _ = closer.close(CloseReason::Unexpected).await;
-				}
-			}
-		}
 		#[cfg(feature = "twisp")]
-		ClientStream::Pty(cmd, pty) => {
+		UpstreamKind::Pty(cmd, pty) => {
 			let mut closer = muxstream.get_close_handle();
 			let id = muxstream.get_stream_id();
 			let (mut rx, mut tx) = muxstream.into_async_rw().into_split();
@@ -238,7 +164,10 @@ async fn forward_stream(
 				}
 			}
 		}
-		ClientStream::Wispnet(stream, mux_id) => {
+		UpstreamKind::Wispnet {
+			stream,
+			server: mux_id,
+		} => {
 			Box::pin(wispnet::handle_stream(
 				muxstream,
 				stream,
@@ -252,18 +181,7 @@ async fn forward_stream(
 			))
 			.await;
 		}
-		ClientStream::NoResolvedAddrs => {
-			let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-		}
-		ClientStream::Invalid => {
-			let _ = muxstream.close(CloseReason::ServerStreamInvalidInfo).await;
-		}
-		ClientStream::Blocked => {
-			let _ = muxstream
-				.close(CloseReason::ServerStreamBlockedAddress)
-				.await;
-		}
-	};
+	}
 }
 
 async fn handle_stream(
@@ -279,11 +197,17 @@ async fn handle_stream(
 		async_speed_limit::clock::StandardClock,
 	>,
 ) {
-	let Some((requested_stream, resolved_stream, stream)) =
-		resolve_stream(connect, &mut muxstream).await
-	else {
-		// muxstream was closed
-		return;
+	let requested_stream = connect.clone();
+	let Upstream {
+		resolved: resolved_stream,
+		kind: stream,
+	} = match upstream::connect(connect).await {
+		Ok(upstream) => upstream,
+		Err(err) => {
+			debug!("failed to connect stream for client id {id:?}: {err}");
+			let _ = muxstream.close(err.close_reason()).await;
+			return;
+		}
 	};
 
 	let uuid = Uuid::new_v4();

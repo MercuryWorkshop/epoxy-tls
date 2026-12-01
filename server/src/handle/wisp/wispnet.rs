@@ -21,7 +21,11 @@ use wisp_mux::{
 	ClientMux, MuxOptions, Role, WispError, WispV2Handshake,
 };
 
-use crate::{stream::ClientStream, transport::WispTransport, CLIENTS, CONFIG};
+use crate::{
+	transport::WispTransport,
+	upstream::{ConnectError, Upstream, UpstreamKind},
+	CLIENTS, CONFIG,
+};
 
 struct WispnetClient {
 	mux: ClientMux,
@@ -129,17 +133,21 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 	}
 }
 
-pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<ClientStream> {
-	if let Some(server) = WISPNET_SERVERS.lock().await.get(&server) {
-		let stream = server
-			.mux
-			.new_stream(packet.stream_type, packet.host, packet.port)
-			.await
-			.context("failed to connect to wispnet server")?;
-		Ok(ClientStream::Wispnet(stream, server.id.clone()))
-	} else {
-		Ok(ClientStream::NoResolvedAddrs)
-	}
+pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<Upstream, ConnectError> {
+	let servers = WISPNET_SERVERS.lock().await;
+	let server = servers.get(&server).ok_or(ConnectError::Unreachable)?;
+	let stream = server
+		.mux
+		.new_stream(packet.stream_type, packet.host.clone(), packet.port)
+		.await
+		.context("failed to connect to wispnet server")?;
+	Ok(Upstream {
+		resolved: packet,
+		kind: UpstreamKind::Wispnet {
+			stream,
+			server: server.id.clone(),
+		},
+	})
 }
 
 async fn copy_wisp(

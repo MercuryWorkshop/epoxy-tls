@@ -1,6 +1,5 @@
 use std::str::FromStr;
 
-use anyhow::bail;
 use futures_util::{SinkExt, StreamExt};
 use log::debug;
 use tokio::{
@@ -12,10 +11,27 @@ use uuid::Uuid;
 use wisp_mux::packet::{CloseReason, ConnectPacket, StreamType};
 
 use crate::{
-	handle::wisp::wispnet::route_wispnet,
-	stream::{ClientStream, ResolvedPacket, WebSocketFrame, WebSocketStreamWrapper},
+	stream::{WebSocketFrame, WebSocketStreamWrapper},
+	upstream::{self, ConnectError, Upstream, UpstreamKind},
 	CLIENTS, CONFIG,
 };
+
+impl ConnectError {
+	fn ws_close(&self) -> (CloseCode, &'static str) {
+		match self {
+			Self::Blocked => (CloseCode::POLICY_VIOLATION, "host is blocked"),
+			Self::Invalid => (
+				CloseCode::POLICY_VIOLATION,
+				"invalid host/port/type combination",
+			),
+			Self::Unreachable => (
+				CloseCode::INTERNAL_SERVER_ERROR,
+				"host did not resolve to any addrs",
+			),
+			Self::Failed(_) => (CloseCode::INTERNAL_SERVER_ERROR, "failed to connect to host"),
+		}
+	}
+}
 
 // TODO rewrite this whole thing
 //      isn't even cancel safe i think
@@ -61,62 +77,15 @@ pub async fn handle_wsproxy(
 	};
 
 	let requested_stream = connect.clone();
-
-	let Ok(resolved) = ClientStream::resolve(connect).await else {
-		let _ = ws
-			.close(CloseCode::INTERNAL_SERVER_ERROR, "failed to resolve host")
-			.await;
-		return Ok(());
-	};
-	let (stream, resolved_stream) = match resolved {
-		ResolvedPacket::Valid(connect) => {
-			let resolved = connect.clone();
-			let Ok(stream) = ClientStream::connect(connect).await else {
-				let _ = ws
-					.close(
-						CloseCode::INTERNAL_SERVER_ERROR,
-						"failed to connect to host",
-					)
-					.await;
-				return Ok(());
-			};
-			(stream, resolved)
-		}
-		ResolvedPacket::ValidWispnet(server, connect) => {
-			let resolved = connect.clone();
-			let Ok(stream) = route_wispnet(server, connect).await else {
-				let _ = ws
-					.close(
-						CloseCode::INTERNAL_SERVER_ERROR,
-						"failed to connect to host",
-					)
-					.await;
-				return Ok(());
-			};
-			(stream, resolved)
-		}
-		ResolvedPacket::NoResolvedAddrs => {
-			let _ = ws
-				.close(
-					CloseCode::INTERNAL_SERVER_ERROR,
-					"host did not resolve to any addrs",
-				)
-				.await;
-			return Ok(());
-		}
-		ResolvedPacket::Blocked => {
-			let _ = ws
-				.close(CloseCode::POLICY_VIOLATION, "host is blocked")
-				.await;
-			return Ok(());
-		}
-		ResolvedPacket::Invalid => {
-			let _ = ws
-				.close(
-					CloseCode::POLICY_VIOLATION,
-					"invalid host/port/type combination",
-				)
-				.await;
+	let Upstream {
+		resolved: resolved_stream,
+		kind: stream,
+	} = match upstream::connect(connect).await {
+		Ok(upstream) => upstream,
+		Err(err) => {
+			debug!("failed to connect wsproxy client id {id:?}: {err}");
+			let (code, reason) = err.ws_close();
+			let _ = ws.close(code, reason).await;
 			return Ok(());
 		}
 	};
@@ -137,7 +106,7 @@ pub async fn handle_wsproxy(
 	}
 
 	match stream {
-		ClientStream::Tcp(stream) => {
+		UpstreamKind::Tcp(stream) => {
 			let mut stream = BufReader::new(stream);
 			let ret: anyhow::Result<()> = async {
 				loop {
@@ -173,7 +142,7 @@ pub async fn handle_wsproxy(
 				}
 			}
 		}
-		ClientStream::Udp(stream) => {
+		UpstreamKind::Udp(stream) => {
 			let ret: anyhow::Result<()> = async {
 				let mut data = vec![0u8; 65507];
 				loop {
@@ -203,47 +172,16 @@ pub async fn handle_wsproxy(
 				}
 			}
 		}
-		ClientStream::UdpSocks5(stream, target) => {
-			let ret: anyhow::Result<()> = async {
-				let mut data = vec![0u8; 65507];
-				loop {
-					select! {
-						x = ws.read() => {
-							match x.transpose()? {
-								Some(WebSocketFrame::Data(data)) => {
-									stream.send_to(&data, target.clone()).await?;
-								}
-								Some(WebSocketFrame::Close | WebSocketFrame::Ignore) => {}
-								None => break Ok(()),
-							}
-						}
-						size = stream.recv_from(&mut data) => {
-							let (size, new_target) = size?;
-							if new_target != target {
-								bail!("target changed while forwarding udp to {target} over socks5");
-							}
-							ws.write(data[..size].to_vec()).await?;
-						}
-					}
-				}
-			}
-			.await;
-			match ret {
-				Ok(()) => {
-					let _ = ws.close(CloseCode::NORMAL_CLOSURE, "").await;
-				}
-				Err(x) => {
-					let _ = ws.close(CloseCode::NORMAL_CLOSURE, &x.to_string()).await;
-				}
-			}
-		}
 		#[cfg(feature = "twisp")]
-		ClientStream::Pty(_, _) => {
+		UpstreamKind::Pty(_, _) => {
 			let _ = ws
 				.close(CloseCode::POLICY_VIOLATION, "twisp is not supported")
 				.await;
 		}
-		ClientStream::Wispnet(mut stream, mux_id) => {
+		UpstreamKind::Wispnet {
+			mut stream,
+			server: mux_id,
+		} => {
 			if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
 				client
 					.0
@@ -291,25 +229,6 @@ pub async fn handle_wsproxy(
 					let _ = ws.close(CloseCode::NORMAL_CLOSURE, &x.to_string()).await;
 				}
 			}
-		}
-		ClientStream::NoResolvedAddrs => {
-			let _ = ws
-				.close(
-					CloseCode::INTERNAL_SERVER_ERROR,
-					"host did not resolve to any addrs",
-				)
-				.await;
-			return Ok(());
-		}
-		ClientStream::Blocked => {
-			let _ = ws
-				.close(CloseCode::POLICY_VIOLATION, "host is blocked")
-				.await;
-		}
-		ClientStream::Invalid => {
-			let _ = ws
-				.close(CloseCode::POLICY_VIOLATION, "host is invalid")
-				.await;
 		}
 	}
 
