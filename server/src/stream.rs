@@ -11,17 +11,16 @@ use fast_socks5::{
 	util::target_addr::TargetAddr,
 };
 use futures_util::{SinkExt, StreamExt};
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
 use log::debug;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio_websockets::{CloseCode, Message, Payload, WebSocketStream};
+use tokio_websockets::{CloseCode, Message, Payload};
 use wisp_mux::{
 	packet::{ConnectPacket, StreamType},
 	stream::MuxStream,
 };
 
 use crate::{
+	transport::WsStream,
 	upstream::{policy, ConnectError},
 	CONFIG, RESOLVER,
 };
@@ -213,7 +212,7 @@ pub enum WebSocketFrame {
 	Ignore,
 }
 
-pub struct WebSocketStreamWrapper(pub WebSocketStream<TokioIo<Upgraded>>);
+pub struct WebSocketStreamWrapper(pub WsStream);
 
 impl WebSocketStreamWrapper {
 	pub async fn read(&mut self) -> Option<Result<WebSocketFrame, tokio_websockets::Error>> {

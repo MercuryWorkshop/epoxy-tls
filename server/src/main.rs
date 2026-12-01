@@ -10,15 +10,16 @@ use clap::Parser;
 use config::{validate_config_cache, BindAddr, Cli, Config, RuntimeFlavor, StatsEndpoint};
 use futures_util::{future::select_all, FutureExt, TryFutureExt};
 use handle::{handle_wisp, handle_wsproxy, wisp::wispnet::handle_wispnet};
+use stream::WebSocketStreamWrapper;
 use hickory_resolver::{
 	config::{NameServerConfig, ResolverConfig},
 	net::runtime::TokioRuntimeProvider,
 	TokioResolver,
 };
 use lazy_static::lazy_static;
-use listener::{PeerAddr, ServerListener};
+use listener::{PeerAddr, ServerListener, ServerStream};
 use log::{debug, error, info, trace, warn};
-use route::{route_stats, ServerRouteResult};
+use route::{route_stats, RouteResult, Routed};
 use stats::generate_stats;
 use tokio::{
 	runtime,
@@ -207,16 +208,7 @@ fn threadpercore_main() -> Result<()> {
 	}
 
 	rt.block_on(async move {
-		tokio::spawn(listen_stats_cli());
-
-		if let Some(bind_addr) = CONFIG
-			.server
-			.stats_endpoint
-			.as_ref()
-			.and_then(StatsEndpoint::get_bindaddr)
-		{
-			tokio::spawn(listen_stats(bind_addr));
-		}
+		spawn_aux();
 
 		let wisp = Box::pin(
 			tokio::spawn(listen_wisp())
@@ -254,7 +246,13 @@ fn threadpercore_init_thread<T: Send + 'static>(
 #[doc(hidden)]
 async fn async_main() -> Result<()> {
 	async_init().await;
+	spawn_aux();
+	listen_wisp().await
+}
 
+/// Starts the stats signal handler and the separate stats listener, if configured.
+#[doc(hidden)]
+fn spawn_aux() {
 	tokio::spawn(listen_stats_cli());
 
 	if let Some(bind_addr) = CONFIG
@@ -263,10 +261,12 @@ async fn async_main() -> Result<()> {
 		.as_ref()
 		.and_then(StatsEndpoint::get_bindaddr)
 	{
-		tokio::spawn(listen_stats(bind_addr));
+		tokio::spawn(async move {
+			if let Err(err) = listen_stats(bind_addr).await {
+				error!("stats server failed: {err:?}");
+			}
+		});
 	}
-
-	listen_wisp().await
 }
 
 #[doc(hidden)]
@@ -283,101 +283,76 @@ async fn listen_stats_cli() {
 #[doc(hidden)]
 async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
 	info!("stats server listening on {:?}", bind_addr);
-	let mut stats_listener = ServerListener::new(&bind_addr)
+	let listener = ServerListener::new(&bind_addr)
 		.await
 		.with_context(|| format!("failed to bind to address {} for stats server", bind_addr.1))?;
 
-	loop {
-		match stats_listener.accept().await {
-			Ok(incoming) => {
-				tokio::spawn(async move {
-					let res = async {
-						let (stream, _) = incoming.into_stream().await?;
-						Box::pin(route_stats(stream)).await
-					};
-					if let Err(e) = res.await {
-						error!("error while routing stats client: {:?}", e);
-					}
-				});
-			}
-			Err(e) => error!("error while accepting stats client: {:?}", e),
-		}
-	}
+	accept_loop(listener, |stream, _| route_stats(stream)).await
 }
 
 #[doc(hidden)]
 async fn listen_wisp() -> Result<()> {
-	let mut listener = ServerListener::new(&CONFIG.server.bind)
+	let listener = ServerListener::new(&CONFIG.server.bind)
 		.await
 		.with_context(|| format!("failed to bind to address {}", CONFIG.server.bind.1))?;
 
-	let stats_endpoint = CONFIG
-		.server
-		.stats_endpoint
-		.as_ref()
-		.and_then(StatsEndpoint::get_endpoint);
+	accept_loop(listener, serve_client).await
+}
 
+/// Accepts forever, running `handler` (after any TLS handshake) in its own task per connection.
+#[doc(hidden)]
+async fn accept_loop<F, Fut>(mut listener: ServerListener, handler: F) -> Result<()>
+where
+	F: Fn(ServerStream, PeerAddr) -> Fut + Clone + Send + 'static,
+	Fut: Future<Output = Result<()>> + Send + 'static,
+{
 	loop {
-		let stats_endpoint = stats_endpoint.clone();
-		match listener.accept().await {
-			Ok(incoming) => {
-				tokio::spawn(async move {
-					let res = async {
-						let (stream, peer) = incoming.into_stream().await?;
-						let client_id = match peer {
-							PeerAddr::Unix(None) => format!("{}-unix_socket", Uuid::new_v4()),
-							peer => peer.to_string(),
-						};
-
-						Box::pin(route::route(
-							stream,
-							stats_endpoint,
-							move |stream, maybe_ip| {
-								let client_id = if let Some(ip) = maybe_ip {
-									format!("{client_id} ({ip})")
-								} else {
-									client_id
-								};
-
-								trace!("routed {:?}: {}", client_id, stream);
-								handle_stream(stream, client_id);
-							},
-						))
-						.await
-					};
-
-					if let Err(e) = res.await {
-						error!("error while routing client: {:?}", e);
-					}
-				});
+		let incoming = match listener.accept().await {
+			Ok(incoming) => incoming,
+			Err(err) => {
+				error!("error while accepting client: {err:?}");
+				continue;
 			}
-			Err(e) => error!("error while accepting client: {:?}", e),
-		}
+		};
+
+		let handler = handler.clone();
+		tokio::spawn(async move {
+			let peer = incoming.peer().clone();
+			let res = async move {
+				let (stream, peer) = incoming.into_stream().await?;
+				handler(stream, peer).await
+			};
+			if let Err(err) = res.await {
+				error!("error while serving client {peer}: {err:?}");
+			}
+		});
 	}
 }
 
 #[doc(hidden)]
-fn handle_stream(stream: ServerRouteResult, id: String) {
-	tokio::spawn(async move {
-		CLIENTS.lock().await.insert(
-			id.clone(),
-			(Mutex::new(HashMap::new()), format!("{stream}")),
-		);
-		let res = match stream {
-			ServerRouteResult::Wisp {
-				stream,
-				has_ws_protocol,
-			} => Box::pin(handle_wisp(stream, has_ws_protocol, id.clone())).await,
-			ServerRouteResult::Wispnet { stream } => {
-				Box::pin(handle_wispnet(stream, id.clone())).await
-			}
-			ServerRouteResult::WsProxy { stream, path, udp } => {
-				Box::pin(handle_wsproxy(stream, id.clone(), path, udp)).await
-			}
-		};
-		if let Err(e) = res {
-			error!("error while handling client: {:?}", e);
+async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
+	let Some(RouteResult { routed, real_ip }) = Box::pin(route::route(stream)).await? else {
+		return Ok(());
+	};
+
+	let id = match (peer, real_ip) {
+		(PeerAddr::Unix(None), _) => format!("{}-unix_socket", Uuid::new_v4()),
+		(peer, Some(ip)) => format!("{peer} ({ip})"),
+		(peer, None) => peer.to_string(),
+	};
+	trace!("routed {id:?}: {routed}");
+
+	CLIENTS.lock().await.insert(
+		id.clone(),
+		(Mutex::new(HashMap::new()), routed.to_string()),
+	);
+	let res = match routed {
+		Routed::Wisp { transport, v2 } => Box::pin(handle_wisp(transport, v2, id.clone())).await,
+		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, id.clone())).await,
+		Routed::WsProxy { ws, path, udp } => {
+			Box::pin(handle_wsproxy(WebSocketStreamWrapper(ws), id.clone(), path, udp)).await
 		}
-		CLIENTS.lock().await.remove(&id)
-	});
+	};
+	CLIENTS.lock().await.remove(&id);
+	res
 }

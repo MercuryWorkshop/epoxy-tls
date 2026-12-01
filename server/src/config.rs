@@ -124,6 +124,10 @@ pub struct ServerConfig {
 
 	/// Whether or not to search for the x-real-ip or x-forwarded-for headers.
 	pub use_real_ip_headers: bool,
+	/// Number of trusted proxies that append to X-Forwarded-For between the client and this
+	/// server, not counting the one that connects to us. The client address is taken this many
+	/// entries from the right (0 = the last entry). X-Real-IP takes precedence when present.
+	pub real_ip_trusted_hops: usize,
 	/// String sent to a request that is not a websocket upgrade request.
 	pub non_ws_response: String,
 
@@ -361,6 +365,7 @@ impl Default for ServerConfig {
 			stats_endpoint: None,
 
 			use_real_ip_headers: false,
+			real_ip_trusted_hops: 0,
 			non_ws_response: ":3".to_string(),
 
 			max_message_size: 64 * 1024,
