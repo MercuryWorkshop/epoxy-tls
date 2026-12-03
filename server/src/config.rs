@@ -241,8 +241,19 @@ pub struct WispConfig {
 pub struct StreamConfig {
 	/// Whether or not to enable TCP nodelay.
 	pub tcp_nodelay: bool,
-	/// Buffer size of reads from TCP sockets.
+	/// Size of the largest read from a TCP upstream, which is also the most data sent to the
+	/// client in one packet. Reads start small and grow to this on streams that keep them full.
 	pub buffer_size: usize,
+	/// Whether or not to close a TCP upstream with a reset when the client closes its stream. A
+	/// socket that is closed normally from this end holds its local port for a minute more
+	/// (`TIME_WAIT`), which makes new connections slow or impossible when streams to one
+	/// destination are opened and closed quickly; a reset lets go of the port at once. The
+	/// upstream is sent the end of the stream first and the reset after it, and only once it
+	/// has acknowledged everything the client sent (otherwise the close is a normal one), so no
+	/// data is lost on the way. An upstream that goes on to write to the stream gets an error,
+	/// and systems other than Linux may report the reset instead of the end of the stream.
+	/// Linux only.
+	pub reset_on_close: bool,
 
 	/// Whether or not to allow Wisp clients to create UDP streams.
 	pub allow_udp: bool,
@@ -510,7 +521,8 @@ impl Default for StreamConfig {
 	fn default() -> Self {
 		Self {
 			tcp_nodelay: true,
-			buffer_size: 128 * 1024,
+			buffer_size: 64 * 1024,
+			reset_on_close: false,
 
 			allow_udp: true,
 			allow_wsproxy_udp: false,

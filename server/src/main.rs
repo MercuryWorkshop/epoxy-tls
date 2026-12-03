@@ -35,11 +35,15 @@ mod limit;
 #[doc(hidden)]
 mod listener;
 #[doc(hidden)]
+mod read_ahead;
+#[doc(hidden)]
 mod registry;
 #[doc(hidden)]
 mod route;
 #[doc(hidden)]
 mod stats;
+#[doc(hidden)]
+mod task_set;
 #[doc(hidden)]
 mod transport;
 #[doc(hidden)]

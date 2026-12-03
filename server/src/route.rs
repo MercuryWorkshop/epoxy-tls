@@ -1,7 +1,6 @@
 //! Deciding what an accepted connection is: wisp, wispnet, wsproxy, or plain HTTP.
 
 use std::{
-	io::Cursor,
 	net::{IpAddr, SocketAddr},
 	sync::{Arc, Mutex},
 };
@@ -25,7 +24,6 @@ use crate::{
 	registry::ClientKind,
 	transport::{self, WispTransport, WsStream},
 	upgrade::{is_upgrade_request, upgrade},
-	util_chain::chain,
 	CONFIG,
 };
 
@@ -129,7 +127,7 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 		.context("failed to await upgrade")?
 		.downcast::<TokioIo<ServerStream>>()
 		.map_err(|_| anyhow!("upgraded connection was not a ServerStream"))?;
-	let ws = transport::websocket(chain(Cursor::new(io.read_buf), io.io.into_inner()));
+	let ws = transport::websocket(transport::ws_io(io.read_buf, io.io.into_inner()));
 
 	let routed = match kind {
 		UpgradeKind::Wisp { wispnet: true, .. } => Routed::Wispnet {

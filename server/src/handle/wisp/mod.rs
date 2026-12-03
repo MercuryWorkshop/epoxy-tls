@@ -9,12 +9,7 @@ use anyhow::Context;
 use event_listener::Event;
 use futures_util::{FutureExt, Sink, SinkExt, Stream, TryStreamExt};
 use log::{debug, trace};
-use tokio::{
-	io::{AsyncBufRead, AsyncWrite},
-	select,
-	task::JoinSet,
-};
-use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
+use tokio::select;
 use wisp_mux::{
 	extensions::{password::PasswordProtocolExtension, ProtocolExtensionListExt},
 	packet::{CloseReason, ConnectPacket},
@@ -25,6 +20,7 @@ use wisp_mux::{
 use crate::{
 	forward::{forward, ForwardEnd, Frontend},
 	registry::ClientEntry,
+	task_set::TaskSet,
 	transport::WispTransport,
 	upstream::{self, ConnectError},
 	CONFIG,
@@ -69,15 +65,8 @@ impl WispFrontend {
 }
 
 impl Frontend for WispFrontend {
-	fn bytes(
-		&mut self,
-	) -> (
-		impl AsyncBufRead + Send + Unpin + '_,
-		impl AsyncWrite + Send + Unpin + '_,
-	) {
-		let (rx, tx) = self.take().into_async_rw().into_split();
-		(rx.compat(), tx.compat_write())
-	}
+	// the multiplexor writes out what is queued for it without being asked
+	const NEEDS_FLUSH: bool = false;
 
 	fn messages(
 		&mut self,
@@ -198,21 +187,25 @@ pub async fn handle_wisp(
 		twisp: twisp_map,
 	});
 
-	let mut set: JoinSet<()> = JoinSet::new();
+	// the multiplexor and every stream run in this task: see `TaskSet`
+	let mut set = TaskSet::new();
 	set.spawn(fut.map(move |x| debug!("wisp client {id} multiplexor result {x:?}")));
 
-	while let Some((connect, stream)) = mux.wait_for_stream().await {
-		set.spawn(serve_mux_stream(ctx.clone(), connect, stream));
-	}
+	let spawner = set.spawner();
+	set.spawn(async move {
+		while let Some((connect, stream)) = mux.wait_for_stream().await {
+			spawner.spawn(serve_mux_stream(ctx.clone(), connect, stream));
+		}
 
-	debug!("shutting down wisp client {id}");
+		debug!("shutting down wisp client {id}");
 
-	let _ = mux.close().await;
-	ctx.shutdown.notify(usize::MAX);
+		let _ = mux.close().await;
+		ctx.shutdown.notify(usize::MAX);
 
-	trace!("waiting for tasks to close for wisp client {id}");
+		trace!("waiting for streams to close for wisp client {id}");
+	});
 
-	while set.join_next().await.is_some() {}
+	set.run().await;
 
 	debug!("wisp client {id} disconnected");
 

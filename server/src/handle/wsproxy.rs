@@ -8,8 +8,6 @@ use futures_util::{
 	Sink, SinkExt, Stream, StreamExt, TryStreamExt,
 };
 use log::debug;
-use tokio::io::{AsyncBufRead, AsyncWrite};
-use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
 use tokio_websockets::{CloseCode, Message};
 use wisp_mux::packet::{ConnectPacket, StreamType};
 
@@ -91,19 +89,7 @@ impl WsFrontend {
 }
 
 impl Frontend for WsFrontend {
-	fn bytes(
-		&mut self,
-	) -> (
-		impl AsyncBufRead + Send + Unpin + '_,
-		impl AsyncWrite + Send + Unpin + '_,
-	) {
-		(
-			StreamReader::new(Self::data(&mut self.rx).map_err(std::io::Error::other)),
-			SinkWriter::new(CopyToBytes::new(
-				Self::sink(&mut self.tx).sink_map_err(std::io::Error::other),
-			)),
-		)
-	}
+	const NEEDS_FLUSH: bool = true;
 
 	fn messages(
 		&mut self,

@@ -10,16 +10,30 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{future::Either, Sink, SinkExt, Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
-use tokio_websockets::{Limits, WebSocketStream};
+use tokio_websockets::{Config, Limits, WebSocketStream};
 use wisp_mux::{
 	ws::{Payload, TokioWebsocketsTransport},
 	WispError,
 };
 
-use crate::{listener::ServerStream, util_chain::Chain, CONFIG};
+use crate::{
+	listener::ServerStream,
+	read_ahead::ReadAhead,
+	util_chain::{chain, Chain},
+	CONFIG,
+};
+
+/// Most bytes taken from a busy websocket connection in one read.
+const READ_AHEAD: usize = 64 * 1024;
+
+/// Bytes of frames queued for a websocket before they are written out in the middle of queueing
+/// more. Whatever is queued is written when the queueing is done in any case; this bounds how
+/// much goes into one write, where the websocket implementation's own 8 KiB would mean one write
+/// for every packet.
+const FLUSH_THRESHOLD: usize = 256 * 1024;
 
 /// An upgraded connection: bytes hyper had already buffered, then the raw stream.
-pub type WsIo = Chain<Cursor<Bytes>, ServerStream>;
+pub type WsIo = Chain<Cursor<Bytes>, ReadAhead<ServerStream>>;
 pub type WsStream = WebSocketStream<WsIo>;
 pub type WsTransport = TokioWebsocketsTransport<WsIo>;
 pub type LdTransport<S = ServerStream> = MapErr<Framed<S, LengthDelimitedCodec>>;
@@ -27,9 +41,16 @@ pub type LdTransport<S = ServerStream> = MapErr<Framed<S, LengthDelimitedCodec>>
 /// Everything `ServerMux`/`ClientMux` is run over.
 pub type WispTransport = Either<WsTransport, LdTransport>;
 
+/// Wraps an upgraded connection for [`websocket`]: `buffered` is what the HTTP server had read
+/// past the upgrade request.
+pub fn ws_io(buffered: Bytes, stream: ServerStream) -> WsIo {
+	chain(Cursor::new(buffered), ReadAhead::new(stream, READ_AHEAD))
+}
+
 /// Serves the server side of a websocket with the configured message size limit.
 pub fn websocket<S: AsyncRead + AsyncWrite + Unpin>(io: S) -> WebSocketStream<S> {
 	tokio_websockets::ServerBuilder::new()
+		.config(Config::default().flush_threshold(FLUSH_THRESHOLD))
 		.limits(Limits::default().max_payload_len(Some(CONFIG.server.max_message_size)))
 		.serve(io)
 }
