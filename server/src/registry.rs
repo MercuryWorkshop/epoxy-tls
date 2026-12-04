@@ -3,6 +3,7 @@
 use std::{
 	collections::HashMap,
 	fmt,
+	future::Future,
 	net::IpAddr,
 	sync::{
 		atomic::{AtomicU64, Ordering::Relaxed},
@@ -11,6 +12,7 @@ use std::{
 	time::Instant,
 };
 
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wisp_mux::packet::ConnectPacket;
 
@@ -18,9 +20,12 @@ use crate::{
 	limit::{Dir, Lane},
 	listener::PeerAddr,
 	upstream::{Upstream, UpstreamKind},
-	user::{self, UserHandle},
+	user::{self, UserHandle, UserId},
 	CONFIG,
 };
+
+/// Why a client was kicked, when no reason was given.
+pub const DEFAULT_KICK_REASON: &str = "quota exceeded";
 
 /// Byte counters. `up` is client → upstream, `down` is upstream → client.
 #[derive(Default)]
@@ -78,6 +83,9 @@ pub struct ClientEntry {
 	relayed: Mutex<HashMap<Uuid, Arc<StreamEntry>>>,
 	/// Traffic of this client's finished streams.
 	closed: Traffic,
+	/// Cancelled to disconnect the client; its handler closes it with `kick_reason`.
+	kick: CancellationToken,
+	kick_reason: OnceLock<Arc<str>>,
 }
 
 pub struct StreamEntry {
@@ -90,6 +98,16 @@ pub struct StreamEntry {
 static CLIENTS: LazyLock<Mutex<HashMap<Uuid, Arc<ClientEntry>>>> = LazyLock::new(Mutex::default);
 /// Traffic of disconnected clients.
 static RETIRED: Traffic = Traffic::new();
+/// Clients that disconnected since the usage pusher last looked. `None` while nothing pushes
+/// usage, so nothing piles up.
+static DEPARTED: Mutex<Option<Vec<Departed>>> = Mutex::new(None);
+
+/// A disconnected client's final traffic.
+pub struct Departed {
+	pub id: Uuid,
+	pub user: Option<UserId>,
+	pub traffic: (u64, u64),
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 	mutex.lock().expect("registry lock was poisoned")
@@ -107,6 +125,8 @@ pub fn register_client(kind: ClientKind, peer: PeerAddr, real_ip: Option<IpAddr>
 		streams: Mutex::default(),
 		relayed: Mutex::default(),
 		closed: Traffic::default(),
+		kick: CancellationToken::new(),
+		kick_reason: OnceLock::new(),
 	});
 	lock(&CLIENTS).insert(entry.id, entry.clone());
 	ClientGuard(entry)
@@ -117,6 +137,38 @@ pub fn register_client(kind: ClientKind, peer: PeerAddr, real_ip: Option<IpAddr>
 pub fn snapshot() -> (Vec<Arc<ClientEntry>>, (u64, u64)) {
 	let clients = lock(&CLIENTS);
 	(clients.values().cloned().collect(), RETIRED.get())
+}
+
+/// Starts keeping disconnected clients' final traffic for [`usage_snapshot`].
+pub fn track_departures() {
+	lock(&DEPARTED).get_or_insert_with(Vec::new);
+}
+
+/// Connected clients and the clients that disconnected since the last call, read together so a
+/// client is in exactly one of them.
+pub fn usage_snapshot() -> (Vec<Arc<ClientEntry>>, Vec<Departed>) {
+	let clients = lock(&CLIENTS);
+	let departed = lock(&DEPARTED)
+		.as_mut()
+		.map_or_else(Vec::new, std::mem::take);
+	(clients.values().cloned().collect(), departed)
+}
+
+/// Kicks every connected client of the given users. Returns how many were kicked.
+pub fn kick_users(users: &HashMap<UserId, Arc<str>>) -> usize {
+	if !users.keys().any(user::is_live) {
+		return 0;
+	}
+
+	let clients = lock(&CLIENTS);
+	let mut kicked = 0;
+	for client in clients.values() {
+		if let Some(reason) = client.user().and_then(|x| users.get(&x.id)) {
+			client.kick(reason.clone());
+			kicked += 1;
+		}
+	}
+	kicked
 }
 
 impl ClientEntry {
@@ -135,6 +187,30 @@ impl ClientEntry {
 
 	pub fn user(&self) -> Option<&UserHandle> {
 		self.user.get()
+	}
+
+	/// Disconnects this client: its handler closes it, giving `reason` where the protocol can.
+	/// The first reason given is kept.
+	pub fn kick(&self, reason: Arc<str>) {
+		let _ = self.kick_reason.set(reason);
+		self.kick.cancel();
+	}
+
+	pub fn is_kicked(&self) -> bool {
+		self.kick.is_cancelled()
+	}
+
+	/// Resolves with the reason once the client is kicked.
+	pub async fn kicked(&self) -> Arc<str> {
+		self.kick.cancelled().await;
+		self.kick_reason()
+	}
+
+	pub fn kick_reason(&self) -> Arc<str> {
+		self.kick_reason
+			.get()
+			.cloned()
+			.unwrap_or_else(|| DEFAULT_KICK_REASON.into())
 	}
 
 	pub fn open_stream(
@@ -207,7 +283,15 @@ impl Drop for ClientGuard {
 	fn drop(&mut self) {
 		let mut clients = lock(&CLIENTS);
 		clients.remove(&self.0.id);
-		RETIRED.add(self.0.traffic());
+		let traffic = self.0.traffic();
+		RETIRED.add(traffic);
+		if let Some(departed) = lock(&DEPARTED).as_mut() {
+			departed.push(Departed {
+				id: self.0.id,
+				user: self.0.user().map(|x| x.id.clone()),
+				traffic,
+			});
+		}
 	}
 }
 
@@ -244,6 +328,11 @@ impl StreamHandle {
 	pub fn entry(&self) -> &Arc<StreamEntry> {
 		&self.entry
 	}
+
+	/// Resolves with the reason once the opening client is kicked.
+	pub fn kicked(&self) -> impl Future<Output = Arc<str>> + Send + '_ {
+		self.owner.kicked()
+	}
 }
 
 impl Drop for StreamHandle {
@@ -256,5 +345,82 @@ impl Drop for StreamHandle {
 		if let Some(relay) = &self.relay {
 			lock(&relay.relayed).remove(&self.id);
 		}
+	}
+}
+
+#[cfg(test)]
+pub mod tests {
+	use std::{net::SocketAddr, time::Duration};
+
+	use super::*;
+
+	/// A registered loopback wisp client of password user `user`.
+	pub fn client(user: &str) -> ClientGuard {
+		let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+		let guard = register_client(ClientKind::Wisp, PeerAddr::Tcp(addr), None);
+		guard.entry().attach_user(Some(user.to_string()));
+		guard
+	}
+
+	/// A user name no other test uses, since the registry is shared.
+	pub fn unique_user() -> String {
+		format!("test-{}", Uuid::new_v4())
+	}
+
+	#[tokio::test]
+	async fn kick_keeps_the_first_reason() {
+		let guard = client(&unique_user());
+		let client = guard.entry();
+		assert!(!client.is_kicked());
+		assert_eq!(&*client.kick_reason(), DEFAULT_KICK_REASON);
+
+		client.kick("first".into());
+		client.kick("second".into());
+		assert!(client.is_kicked());
+		let reason = tokio::time::timeout(Duration::from_secs(1), client.kicked())
+			.await
+			.unwrap();
+		assert_eq!(&*reason, "first");
+	}
+
+	#[test]
+	fn kick_users_only_kicks_listed_users() {
+		let (alice, bob) = (unique_user(), unique_user());
+		let a1 = client(&alice);
+		let a2 = client(&alice);
+		let b = client(&bob);
+
+		let users = HashMap::from([(UserId::Password(alice), Arc::<str>::from("over"))]);
+		assert_eq!(kick_users(&users), 2);
+		assert!(a1.entry().is_kicked() && a2.entry().is_kicked());
+		assert_eq!(&*a1.entry().kick_reason(), "over");
+		assert!(!b.entry().is_kicked());
+
+		let nobody = HashMap::from([(UserId::Password(unique_user()), Arc::<str>::from("x"))]);
+		assert_eq!(kick_users(&nobody), 0);
+	}
+
+	#[test]
+	fn departures_are_reported_once() {
+		track_departures();
+		let user = unique_user();
+		let guard = client(&user);
+		let id = guard.entry().id;
+
+		let (live, departed) = usage_snapshot();
+		assert!(live.iter().any(|x| x.id == id));
+		assert!(!departed.iter().any(|x| x.id == id));
+		drop(live);
+
+		drop(guard);
+		let (live, departed) = usage_snapshot();
+		assert!(!live.iter().any(|x| x.id == id));
+		let mine: Vec<_> = departed.iter().filter(|x| x.id == id).collect();
+		assert_eq!(mine.len(), 1);
+		assert_eq!(mine[0].user, Some(UserId::Password(user)));
+		assert_eq!(mine[0].traffic, (0, 0));
+
+		let (_, departed) = usage_snapshot();
+		assert!(!departed.iter().any(|x| x.id == id));
 	}
 }

@@ -4,7 +4,8 @@ use std::{
 	collections::VecDeque,
 	future::{poll_fn, Future},
 	io::{self, ErrorKind, IoSlice},
-	pin::Pin,
+	pin::{pin, Pin},
+	sync::Arc,
 	task::Poll,
 };
 
@@ -31,6 +32,8 @@ pub enum ForwardEnd {
 	/// The upstream closed with this reason (wispnet).
 	Closed(CloseReason),
 	Failed(anyhow::Error),
+	/// The client was kicked, for this reason.
+	Kicked(Arc<str>),
 }
 
 impl<E: Into<anyhow::Error>> From<Result<(), E>> for ForwardEnd {
@@ -64,8 +67,45 @@ pub trait Frontend: Send {
 
 /// Forwards until either side ends, counting and limiting through the stream's lanes, then
 /// closes the frontend.
-pub async fn forward<F: Frontend>(kind: UpstreamKind, mut frontend: F, stream: &StreamHandle) {
-	let (up, down) = stream.lanes();
+// these are not async themselves, so their futures are not nested in another that holds the
+// same arguments
+pub fn forward<'a, F: Frontend + 'a>(
+	kind: UpstreamKind,
+	frontend: F,
+	stream: &'a StreamHandle,
+) -> impl Future<Output = ()> + Send + 'a {
+	forward_until(kind, frontend, || (stream.lanes(), std::future::pending()))
+}
+
+/// [`forward`], also ending once the client is kicked, for a frontend that is the client's
+/// whole connection. (A wisp stream ends with its connection instead.)
+pub fn forward_until_kicked<'a, F: Frontend + 'a>(
+	kind: UpstreamKind,
+	frontend: F,
+	stream: &'a StreamHandle,
+) -> impl Future<Output = ()> + Send + 'a {
+	forward_until(kind, frontend, || (stream.lanes(), stream.kicked()))
+}
+
+/// [`forward`], with the lanes and the future that resolves once the client is kicked made by
+/// `setup`. They are made in place rather than passed in, which would hold them twice.
+async fn forward_until<F: Frontend, K: Future<Output = Arc<str>>>(
+	kind: UpstreamKind,
+	mut frontend: F,
+	setup: impl FnOnce() -> ((Lane, Lane), K),
+) {
+	let ((up, down), kicked) = setup();
+	let mut kicked = pin!(kicked);
+	// raced in each arm rather than around the match, which would hold `kind` twice
+	macro_rules! until_kicked {
+		($work:expr) => {
+			select! {
+				biased;
+				end = $work => end,
+				reason = &mut kicked => ForwardEnd::Kicked(reason),
+			}
+		};
+	}
 
 	let end = match kind {
 		UpstreamKind::Tcp(tcp) => {
@@ -73,11 +113,11 @@ pub async fn forward<F: Frontend>(kind: UpstreamKind, mut frontend: F, stream: &
 				max_read: CONFIG.stream.buffer_size,
 				reset_on_close: CONFIG.stream.reset_on_close,
 			};
-			forward_tcp(&mut frontend, tcp, up, down, opts).await
+			until_kicked!(forward_tcp(&mut frontend, tcp, up, down, opts))
 		}
-		UpstreamKind::Udp(udp) => forward_udp(&mut frontend, &udp, &up, &down).await,
+		UpstreamKind::Udp(udp) => until_kicked!(forward_udp(&mut frontend, &udp, &up, &down)),
 		UpstreamKind::Wispnet { stream, .. } => {
-			forward_wispnet(&mut frontend, stream, &up, &down).await
+			until_kicked!(forward_wispnet(&mut frontend, stream, &up, &down))
 		}
 		#[cfg(feature = "twisp")]
 		UpstreamKind::Pty(..) => ForwardEnd::Failed(anyhow::anyhow!("twisp is only supported over wisp")),
@@ -388,7 +428,6 @@ async fn pump(
 mod tests {
 	use std::{
 		convert::Infallible,
-		sync::Arc,
 		task::Context,
 		time::{Duration, Instant},
 	};
@@ -397,7 +436,7 @@ mod tests {
 	use tokio::{
 		io::{AsyncReadExt, AsyncWriteExt},
 		net::TcpListener,
-		sync::mpsc,
+		sync::{mpsc, oneshot},
 	};
 	use wisp_mux::packet::{ConnectPacket, StreamType};
 
@@ -608,6 +647,56 @@ mod tests {
 		assert_eq!(far_end.await.unwrap().unwrap(), *b"hello");
 		assert_eq!(frontend.received(), b"response");
 		assert_eq!(entry.traffic.get(), (5, 8));
+	}
+
+	/// A frontend that reports how forwarding ended.
+	struct EndFrontend(TestFrontend, Option<oneshot::Sender<String>>);
+
+	impl Frontend for EndFrontend {
+		const NEEDS_FLUSH: bool = true;
+
+		fn messages(
+			&mut self,
+		) -> (
+			impl Stream<Item = anyhow::Result<Bytes>> + Send + Unpin + '_,
+			impl Sink<Bytes, Error = anyhow::Error> + Send + Unpin + '_,
+		) {
+			self.0.messages()
+		}
+
+		async fn finish(mut self, end: ForwardEnd) {
+			let end = match end {
+				ForwardEnd::Kicked(reason) => format!("kicked: {reason}"),
+				ForwardEnd::Done => "done".into(),
+				ForwardEnd::Closed(_) => "closed".into(),
+				ForwardEnd::Failed(err) => format!("failed: {err}"),
+			};
+			let _ = self.1.take().unwrap().send(end);
+		}
+	}
+
+	#[tokio::test]
+	async fn kicking_ends_a_forward() {
+		let (near, mut far) = upstream().await;
+		let (_to_server, frontend) = TestFrontend::new();
+		let (end_tx, end_rx) = oneshot::channel();
+		let (_, up, down) = lanes();
+		let (kick_tx, kick_rx) = oneshot::channel::<Arc<str>>();
+
+		let forwarding = tokio::spawn(forward_until(
+			UpstreamKind::Tcp(near),
+			EndFrontend(frontend, Some(end_tx)),
+			move || ((up, down), async move { kick_rx.await.unwrap() }),
+		));
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert!(!forwarding.is_finished());
+
+		kick_tx.send("over quota".into()).unwrap();
+		assert_eq!(end_rx.await.unwrap(), "kicked: over quota");
+		forwarding.await.unwrap();
+		// the upstream is closed too
+		let mut rest = Vec::new();
+		far.read_to_end(&mut rest).await.unwrap();
 	}
 
 	#[tokio::test]

@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::SinkExt;
 use log::debug;
-use tokio::sync::Mutex;
+use tokio::{select, sync::Mutex};
 use wisp_mux::{
 	extensions::{
 		AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder, ProtocolExtensionListExt,
@@ -22,6 +22,7 @@ use wisp_mux::{
 };
 
 use crate::{
+	quota,
 	registry::ClientEntry,
 	transport::WispTransport,
 	upstream::{ConnectError, Upstream, UpstreamKind},
@@ -152,6 +153,9 @@ pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<Upstrea
 
 pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> Result<()> {
 	client.attach_user(None);
+	if quota::admit(&client).await.is_err() {
+		return Ok(());
+	}
 
 	let net_id = WISPNET_IDS.fetch_add(1, Ordering::SeqCst);
 
@@ -159,7 +163,7 @@ pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> 
 	let handshake = Some(WispV2Handshake::new(extensions));
 	let required = vec![WispnetServerProtocolExtension::ID];
 
-	let (mux, fut) = Box::pin(ClientMux::new(
+	let (mux, mut fut) = Box::pin(ClientMux::new(
 		stream,
 		handshake,
 		required,
@@ -184,7 +188,23 @@ pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> 
 	);
 
 	// probably the only time someone would do this
-	let ret = fut.await;
+	let ret = select! {
+		ret = &mut fut => ret,
+		reason = client.kicked() => {
+			debug!("kicking wispnet client {}: {reason}", client.id);
+			let server = WISPNET_SERVERS.lock().await.remove(&net_id);
+			// the multiplexor has to keep running to send the close
+			let close = async {
+				if let Some(server) = server {
+					let _ = server
+						.mux
+						.close_with_reason(CloseReason::ServerStreamThrottled)
+						.await;
+				}
+			};
+			tokio::join!(close, &mut fut).1
+		}
+	};
 	debug!("wispnet client {} multiplexor result {ret:?}", client.id);
 
 	WISPNET_SERVERS.lock().await.remove(&net_id);
