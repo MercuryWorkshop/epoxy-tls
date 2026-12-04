@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-	header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
+	header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
 	http::uri::Scheme,
 	Request, StatusCode, Uri,
 };
@@ -44,14 +44,35 @@ pub fn is_https(uri: &Uri) -> bool {
 	uri.scheme() == Some(&Scheme::HTTPS)
 }
 
+/// The header `token` is sent in: `Authorization: Bearer <token>`, or the token as is in
+/// `header`.
+pub fn auth_header(
+	token: Option<&str>,
+	header: Option<&str>,
+) -> anyhow::Result<Option<(HeaderName, HeaderValue)>> {
+	let Some(token) = token else {
+		return Ok(None);
+	};
+	let (name, value) = match header {
+		Some(header) => (
+			HeaderName::try_from(header).context("invalid token header")?,
+			token.to_string(),
+		),
+		None => (AUTHORIZATION, format!("Bearer {token}")),
+	};
+	let mut value = HeaderValue::try_from(value).context("invalid token")?;
+	value.set_sensitive(true);
+	Ok(Some((name, value)))
+}
+
 pub struct Receiver {
 	client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
-	auth: Option<HeaderValue>,
+	auth: Option<(HeaderName, HeaderValue)>,
 }
 
 impl Receiver {
 	/// `tls` is whether any URL is https, so the system's root certificates must be found.
-	pub fn new(token: Option<&str>, tls: bool) -> anyhow::Result<Self> {
+	pub fn new(token: Option<&str>, token_header: Option<&str>, tls: bool) -> anyhow::Result<Self> {
 		let provider = Arc::new(rustls::crypto::ring::default_provider());
 		let builder = match HttpsConnectorBuilder::new()
 			.with_provider_and_native_roots(provider.clone())
@@ -75,14 +96,7 @@ impl Receiver {
 			.pool_max_idle_per_host(32)
 			.build(builder.https_or_http().enable_http1().build());
 
-		let auth = token
-			.map(|token| {
-				let mut value = HeaderValue::try_from(format!("Bearer {token}"))?;
-				value.set_sensitive(true);
-				anyhow::Ok(value)
-			})
-			.transpose()
-			.context("invalid token")?;
+		let auth = auth_header(token, token_header)?;
 
 		Ok(Self { client, auth })
 	}
@@ -101,8 +115,8 @@ impl Receiver {
 				USER_AGENT,
 				concat!("epoxy-server/", env!("CARGO_PKG_VERSION")),
 			);
-		if let Some(auth) = &self.auth {
-			req = req.header(AUTHORIZATION, auth.clone());
+		if let Some((name, value)) = &self.auth {
+			req = req.header(name, value.clone());
 		}
 		if let Some(key) = idempotency_key {
 			req = req.header("idempotency-key", key);
@@ -271,8 +285,12 @@ mod tests {
 	}
 
 	fn target(uri: Uri, token: Option<&str>) -> PushTarget {
+		target_with_header(uri, token, None)
+	}
+
+	fn target_with_header(uri: Uri, token: Option<&str>, header: Option<&str>) -> PushTarget {
 		PushTarget {
-			receiver: Arc::new(Receiver::new(token, false).unwrap()),
+			receiver: Arc::new(Receiver::new(token, header, false).unwrap()),
 			uri,
 			timeout: Duration::from_millis(500),
 		}
@@ -294,6 +312,19 @@ mod tests {
 			.to_str()
 			.unwrap()
 			.starts_with("epoxy-server/"));
+	}
+
+	#[tokio::test]
+	async fn push_sends_the_token_in_a_custom_header() {
+		let (uri, mut seen, _) = server(200, "").await;
+		let res = target_with_header(uri, Some("secret"), Some("x-internal-auth"))
+			.deliver(&sealed())
+			.await;
+		assert!(matches!(res, Delivery::Acked(None)));
+
+		let seen = seen.recv().await.unwrap();
+		assert_eq!(seen.headers["x-internal-auth"], "secret");
+		assert!(seen.headers.get("authorization").is_none());
 	}
 
 	#[tokio::test]
@@ -352,7 +383,7 @@ mod tests {
 	async fn checks_reuse_connections() {
 		let (uri, mut seen, accepted) = server(200, r#"{"blocked": true, "reason": "over"}"#).await;
 		let checker = CheckTarget {
-			receiver: Arc::new(Receiver::new(None, false).unwrap()),
+			receiver: Arc::new(Receiver::new(None, None, false).unwrap()),
 			uri,
 			server: "eu-1".into(),
 		};
@@ -376,7 +407,7 @@ mod tests {
 		for (status, body) in [(500, ""), (200, "nonsense")] {
 			let (uri, _seen, _) = server(status, body).await;
 			let checker = CheckTarget {
-				receiver: Arc::new(Receiver::new(None, false).unwrap()),
+				receiver: Arc::new(Receiver::new(None, None, false).unwrap()),
 				uri,
 				server: String::new(),
 			};

@@ -154,10 +154,12 @@ pub struct StatsPushConfig {
 	pub shutdown_timeout: u64,
 	/// Name of this server in pushes and checks, to tell several apart.
 	pub server_name: String,
-	/// Sent as `Authorization: Bearer <token>` to both URLs. Never serialized, so it stays out
-	/// of the stats output.
+	/// Sent as `Authorization: Bearer <token>` to both URLs, or as is in `token_header`. Never
+	/// serialized, so it stays out of the stats output.
 	#[serde(skip_serializing)]
 	pub token: Option<String>,
+	/// Header to send `token` in, as is, instead of `Authorization: Bearer`.
+	pub token_header: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -481,6 +483,7 @@ impl Default for StatsPushConfig {
 			shutdown_timeout: 5,
 			server_name: String::new(),
 			token: None,
+			token_header: None,
 		}
 	}
 }
@@ -501,6 +504,11 @@ impl StatsPushConfig {
 				bail!("server.stats_push.{name} must be positive");
 			}
 		}
+		if self.token_header.is_some() && self.token.is_none() {
+			bail!("server.stats_push.token_header is set without a token");
+		}
+		crate::push::auth_header(self.token.as_deref(), self.token_header.as_deref())
+			.context("invalid server.stats_push.token or token_header")?;
 		if self.timeout >= self.interval {
 			warn!("server.stats_push.timeout is not shorter than its interval; slow pushes will delay the next ones");
 		}
@@ -800,6 +808,7 @@ stats_endpoint = "/stats"
 url = "https://billing.internal/epoxy/usage"
 check_url = "https://billing.internal/epoxy/check"
 token = "secret"
+token_header = "x-internal-auth"
 interval = 30
 on_check_error = "deny"
 "#,
@@ -811,11 +820,13 @@ on_check_error = "deny"
 		assert_eq!(push.timeout, 10);
 		assert_eq!(push.on_check_error, CheckErrorPolicy::Deny);
 		assert_eq!(push.token.as_deref(), Some("secret"));
+		assert_eq!(push.token_header.as_deref(), Some("x-internal-auth"));
 		push.validate().unwrap();
 
 		let ser = config.ser().unwrap();
 		assert!(ser.contains("billing.internal/epoxy/check"), "{ser}");
 		assert!(!ser.contains("secret"), "{ser}");
+		assert!(ser.contains("x-internal-auth"), "{ser}");
 		let again = Config::de(&ser).unwrap();
 		assert_eq!(again.server.stats_push.unwrap().interval, 30);
 	}
@@ -837,5 +848,18 @@ on_check_error = "deny"
 		}
 		.validate()
 		.is_err());
+
+		let with_header = |token: Option<&str>, header: &str| StatsPushConfig {
+			token: token.map(Into::into),
+			token_header: Some(header.into()),
+			..push("http://host/", 60)
+		};
+		assert!(with_header(Some("secret"), "x-internal-auth")
+			.validate()
+			.is_ok());
+		assert!(with_header(None, "x-internal-auth").validate().is_err());
+		assert!(with_header(Some("secret"), "not a header")
+			.validate()
+			.is_err());
 	}
 }

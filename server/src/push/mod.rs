@@ -27,7 +27,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub use self::http::parse_url;
+pub use self::http::{auth_header, parse_url};
 use self::{
 	http::{is_https, CheckTarget, PushTarget, Receiver},
 	ledger::{Ledger, Open, Sample},
@@ -260,7 +260,11 @@ pub fn spawn(cfg: &'static StatsPushConfig) -> anyhow::Result<PushHandle> {
 	let url = parse_url(&cfg.url)?;
 	let check_url = cfg.check_url.as_deref().map(parse_url).transpose()?;
 	let tls = is_https(&url) || check_url.as_ref().is_some_and(is_https);
-	let receiver = Arc::new(Receiver::new(cfg.token.as_deref(), tls)?);
+	let receiver = Arc::new(Receiver::new(
+		cfg.token.as_deref(),
+		cfg.token_header.as_deref(),
+		tls,
+	)?);
 
 	info!(
 		"pushing usage to {} every {}s{}",
