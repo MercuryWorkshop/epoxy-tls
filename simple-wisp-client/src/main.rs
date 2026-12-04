@@ -123,7 +123,7 @@ async fn create_mux(
 			hyper::header::HeaderValue::from_static("wisp-v2"),
 		)?;
 	}
-	let transport = TokioWebsocketsTransport(builder.connect().await?.0);
+	let transport = TokioWebsocketsTransport::new(builder.connect().await?.0);
 
 	let mut extensions: Vec<AnyProtocolExtensionBuilder> = Vec::new();
 	let mut extension_ids: Vec<u8> = Vec::new();

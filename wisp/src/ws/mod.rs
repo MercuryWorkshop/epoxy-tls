@@ -8,6 +8,9 @@ use crate::WispError;
 mod unfold;
 pub use unfold::*;
 
+#[cfg(any(feature = "tokio-websockets", feature = "tokio-tungstenite"))]
+mod keepalive;
+
 #[cfg(feature = "tokio-websockets")]
 mod tokio_websockets;
 #[cfg(feature = "tokio-websockets")]

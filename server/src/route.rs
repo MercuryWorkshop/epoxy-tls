@@ -15,7 +15,6 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use log::{debug, error, trace};
-use wisp_mux::ws::TokioWebsocketsTransport;
 
 use crate::{
 	config::{SocketTransport, StatsEndpoint},
@@ -131,10 +130,10 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 
 	let routed = match kind {
 		UpgradeKind::Wisp { wispnet: true, .. } => Routed::Wispnet {
-			transport: Either::Left(TokioWebsocketsTransport(ws)),
+			transport: Either::Left(transport::wisp_websocket(ws)),
 		},
 		UpgradeKind::Wisp { v2, .. } => Routed::Wisp {
-			transport: Either::Left(TokioWebsocketsTransport(ws)),
+			transport: Either::Left(transport::wisp_websocket(ws)),
 			v2,
 		},
 		UpgradeKind::WsProxy { path, udp } => Routed::WsProxy { ws, path, udp },

@@ -183,6 +183,9 @@ pub struct ServerConfig {
 
 	/// Max WebSocket message size that can be recieved.
 	pub max_message_size: usize,
+	/// Seconds between WebSocket pings sent to wisp clients, which keep proxies in front of the
+	/// server (and clients) from closing connections that have gone idle. Unset to send none.
+	pub websocket_keepalive: Option<u64>,
 
 	/// Server log level.
 	pub log_level: LevelFilter,
@@ -421,6 +424,10 @@ pub async fn validate_config_cache() {
 		CONFIG.server.ipv6_user_prefix <= 128,
 		"server.ipv6_user_prefix must be at most 128"
 	);
+	assert!(
+		CONFIG.server.websocket_keepalive != Some(0),
+		"server.websocket_keepalive must be positive"
+	);
 	if let Some(push) = &CONFIG.server.stats_push {
 		push.validate().unwrap();
 	}
@@ -504,6 +511,7 @@ impl Default for ServerConfig {
 			non_ws_response: ":3".to_string(),
 
 			max_message_size: 64 * 1024,
+			websocket_keepalive: None,
 
 			log_level: LevelFilter::Info,
 			runtime: RuntimeFlavor::default(),

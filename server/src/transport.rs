@@ -4,6 +4,7 @@ use std::{
 	io::Cursor,
 	pin::Pin,
 	task::{Context, Poll},
+	time::Duration,
 };
 
 use bytes::{Bytes, BytesMut};
@@ -12,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_websockets::{Config, Limits, WebSocketStream};
 use wisp_mux::{
+	timer::TokioTimer,
 	ws::{Payload, TokioWebsocketsTransport},
 	WispError,
 };
@@ -53,6 +55,15 @@ pub fn websocket<S: AsyncRead + AsyncWrite + Unpin>(io: S) -> WebSocketStream<S>
 		.config(Config::default().flush_threshold(FLUSH_THRESHOLD))
 		.limits(Limits::default().max_payload_len(Some(CONFIG.server.max_message_size)))
 		.serve(io)
+}
+
+/// Wraps a websocket for a wisp multiplexor, pinging the client as configured.
+pub fn wisp_websocket(ws: WsStream) -> WsTransport {
+	let transport = TokioWebsocketsTransport::new(ws);
+	match CONFIG.server.websocket_keepalive {
+		Some(secs) => transport.with_keepalive(&TokioTimer, Duration::from_secs(secs)),
+		None => transport,
+	}
 }
 
 /// Little-endian u32 length-prefixed frames.
@@ -132,5 +143,29 @@ mod tests {
 		stream.send(Bytes::from_static(b"hello")).await.unwrap();
 		let data = accepted.next().await.unwrap().unwrap();
 		assert_eq!(&data[..], b"hello");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn websocket_keepalive_pings() {
+		let (a, b) = tokio::io::duplex(64 * 1024);
+		let mut server = TokioWebsocketsTransport::new(websocket(a))
+			.with_keepalive(&TokioTimer, Duration::from_secs(30));
+		let mut client = tokio_websockets::ClientBuilder::new().take_over(b);
+
+		// the server only reads, like an idle multiplexor; the client's pongs are skipped
+		let server = tokio::spawn(async move { server.next().await.unwrap().unwrap() });
+
+		let start = tokio::time::Instant::now();
+		for n in 1..=3 {
+			let msg = client.next().await.unwrap().unwrap();
+			assert!(msg.is_ping());
+			assert_eq!(start.elapsed(), Duration::from_secs(30 * n));
+		}
+
+		client
+			.send(tokio_websockets::Message::binary("hello"))
+			.await
+			.unwrap();
+		assert_eq!(&server.await.unwrap()[..], b"hello");
 	}
 }
