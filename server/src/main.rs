@@ -1,8 +1,9 @@
 #![doc(html_no_source)]
+#![feature(ip)]
 #![deny(clippy::todo)]
 #![allow(unexpected_cfgs)]
 
-use std::{collections::HashMap, fs::read_to_string, future::Future, net::IpAddr, pin::Pin};
+use std::{fs::read_to_string, future::Future, net::IpAddr, pin::Pin, sync::LazyLock};
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
@@ -14,39 +15,45 @@ use hickory_resolver::{
 	net::runtime::TokioRuntimeProvider,
 	TokioResolver,
 };
-use lazy_static::lazy_static;
-use listener::ServerListener;
+use listener::{PeerAddr, ServerListener, ServerStream};
 use log::{debug, error, info, trace, warn};
-use route::{route_stats, ServerRouteResult};
+use route::{route_stats, RouteResult, Routed};
 use stats::generate_stats;
 use tokio::{
 	runtime,
 	signal::unix::{signal, SignalKind},
-	sync::{oneshot, Mutex},
+	sync::oneshot,
 };
-use uuid::Uuid;
-use wisp_mux::packet::ConnectPacket;
 
 pub mod config;
 #[doc(hidden)]
+mod forward;
+#[doc(hidden)]
 mod handle;
 #[doc(hidden)]
+mod limit;
+#[doc(hidden)]
 mod listener;
+#[doc(hidden)]
+mod read_ahead;
+#[doc(hidden)]
+mod registry;
 #[doc(hidden)]
 mod route;
 #[doc(hidden)]
 mod stats;
 #[doc(hidden)]
-mod stream;
+mod task_set;
+#[doc(hidden)]
+mod transport;
 #[doc(hidden)]
 mod upgrade;
 #[doc(hidden)]
+mod upstream;
+#[doc(hidden)]
+mod user;
+#[doc(hidden)]
 mod util_chain;
-#[doc(hidden)]
-mod util_map_err;
-
-#[doc(hidden)]
-type Client = (Mutex<HashMap<Uuid, (ConnectPacket, ConnectPacket)>>, String);
 
 #[doc(hidden)]
 #[derive(Debug)]
@@ -80,51 +87,62 @@ impl Resolver {
 	}
 }
 
-lazy_static! {
-	#[doc(hidden)]
-	pub static ref CLI: Cli = Cli::parse();
-	#[doc(hidden)]
-	pub static ref CONFIG: Config = {
-		if let Some(path) = &CLI.config {
-			Config::de(
-				&read_to_string(path)
-					.context("failed to read config")
-					.unwrap(),
-			)
-			.context("failed to parse config")
-			.unwrap()
-		} else {
-			Config::default()
-		}
-	};
-	#[doc(hidden)]
-	pub static ref CLIENTS: Mutex<HashMap<String, Client>> = Mutex::new(HashMap::new());
-	#[doc(hidden)]
-	pub static ref RESOLVER: Resolver = {
-		if CONFIG.stream.dns_servers.is_empty() {
-			match TokioResolver::builder_tokio() {
-				Ok(builder) => Resolver::Hickory(builder.build().unwrap()),
-				Err(_) => {
-					warn!("unable to read system dns configuration. using system dns resolver with no caching");
-					Resolver::System
-				}
+#[doc(hidden)]
+pub static CLI: LazyLock<Cli> = LazyLock::new(|| {
+	if cfg!(test) {
+		// the test harness's own arguments would not parse
+		Cli::parse_from(["epoxy-server"])
+	} else {
+		Cli::parse()
+	}
+});
+
+#[doc(hidden)]
+pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
+	if let Some(path) = &CLI.config {
+		Config::de(
+			&read_to_string(path)
+				.context("failed to read config")
+				.unwrap(),
+		)
+		.context("failed to parse config")
+		.unwrap()
+	} else {
+		Config::default()
+	}
+});
+
+#[doc(hidden)]
+pub static RESOLVER: LazyLock<Resolver> = LazyLock::new(|| {
+	if CONFIG.stream.dns_servers.is_empty() {
+		match TokioResolver::builder_tokio() {
+			Ok(builder) => Resolver::Hickory(builder.build().unwrap()),
+			Err(err) => {
+				warn!("unable to read system dns configuration. using system dns resolver with no caching {err:?}");
+				Resolver::System
 			}
-		} else {
-			Resolver::Hickory(
-				TokioResolver::builder_with_config(
-					ResolverConfig::from_parts(
-						None,
-						Vec::new(),
-						CONFIG.stream.dns_servers.iter().copied().map(NameServerConfig::udp_and_tcp).collect()
-					),
-					TokioRuntimeProvider::default(),
-				)
-				.build()
-				.unwrap()
-			)
 		}
-	};
-}
+	} else {
+		Resolver::Hickory(
+			TokioResolver::builder_with_config(
+				ResolverConfig::from_parts(
+					None,
+					Vec::new(),
+					CONFIG
+						.stream
+						.dns_servers
+						.iter()
+						.copied()
+						.map(NameServerConfig::udp_and_tcp)
+						.collect(),
+				),
+				TokioRuntimeProvider::default(),
+			)
+			.build()
+			.unwrap(),
+		)
+	}
+});
 
 #[doc(hidden)]
 #[global_allocator]
@@ -199,16 +217,7 @@ fn threadpercore_main() -> Result<()> {
 	}
 
 	rt.block_on(async move {
-		tokio::spawn(listen_stats_cli());
-
-		if let Some(bind_addr) = CONFIG
-			.server
-			.stats_endpoint
-			.as_ref()
-			.and_then(StatsEndpoint::get_bindaddr)
-		{
-			tokio::spawn(listen_stats(bind_addr));
-		}
+		spawn_aux();
 
 		let wisp = Box::pin(
 			tokio::spawn(listen_wisp())
@@ -246,7 +255,13 @@ fn threadpercore_init_thread<T: Send + 'static>(
 #[doc(hidden)]
 async fn async_main() -> Result<()> {
 	async_init().await;
+	spawn_aux();
+	listen_wisp().await
+}
 
+/// Starts the stats signal handler and the separate stats listener, if configured.
+#[doc(hidden)]
+fn spawn_aux() {
 	tokio::spawn(listen_stats_cli());
 
 	if let Some(bind_addr) = CONFIG
@@ -255,109 +270,93 @@ async fn async_main() -> Result<()> {
 		.as_ref()
 		.and_then(StatsEndpoint::get_bindaddr)
 	{
-		tokio::spawn(listen_stats(bind_addr));
+		tokio::spawn(async move {
+			if let Err(err) = listen_stats(bind_addr).await {
+				error!("stats server failed: {err:?}");
+			}
+		});
 	}
-
-	listen_wisp().await
 }
 
 #[doc(hidden)]
 async fn listen_stats_cli() {
 	let mut sig = signal(SignalKind::user_defined1()).unwrap();
 	while sig.recv().await.is_some() {
-		match generate_stats().await {
-			Ok(stats) => info!("Stats:\n{}", stats),
-			Err(err) => error!("error while creating stats {:?}", err),
+		match generate_stats() {
+			Ok(stats) => info!("Stats:\n{stats}"),
+			Err(err) => error!("error while creating stats {err:?}"),
 		}
 	}
 }
 
 #[doc(hidden)]
 async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
-	info!("stats server listening on {:?}", bind_addr);
-	let mut stats_listener = ServerListener::new(&bind_addr)
+	info!("stats server listening on {bind_addr:?}");
+	let listener = ServerListener::new(&bind_addr)
 		.await
 		.with_context(|| format!("failed to bind to address {} for stats server", bind_addr.1))?;
 
-	loop {
-		match stats_listener.accept().await {
-			Ok((stream, _)) => {
-				tokio::spawn(async move {
-					if let Err(e) = Box::pin(route_stats(stream)).await {
-						error!("error while routing stats client: {:?}", e);
-					}
-				});
-			}
-			Err(e) => error!("error while accepting stats client: {:?}", e),
-		}
-	}
+	accept_loop(listener, |stream, _| route_stats(stream)).await
 }
 
 #[doc(hidden)]
 async fn listen_wisp() -> Result<()> {
-	let mut listener = ServerListener::new(&CONFIG.server.bind)
+	let listener = ServerListener::new(&CONFIG.server.bind)
 		.await
 		.with_context(|| format!("failed to bind to address {}", CONFIG.server.bind.1))?;
 
-	let stats_endpoint = CONFIG
-		.server
-		.stats_endpoint
-		.as_ref()
-		.and_then(StatsEndpoint::get_endpoint);
+	accept_loop(listener, serve_client).await
+}
 
+/// Accepts forever, running `handler` (after any TLS handshake) in its own task per connection.
+#[doc(hidden)]
+async fn accept_loop<F, Fut>(mut listener: ServerListener, handler: F) -> Result<()>
+where
+	F: Fn(ServerStream, PeerAddr) -> Fut + Clone + Send + 'static,
+	Fut: Future<Output = Result<()>> + Send + 'static,
+{
 	loop {
-		let stats_endpoint = stats_endpoint.clone();
-		match listener.accept().await {
-			Ok((stream, client_id)) => {
-				tokio::spawn(async move {
-					let res = Box::pin(route::route(
-						stream,
-						stats_endpoint,
-						move |stream, maybe_ip| {
-							let client_id = if let Some(ip) = maybe_ip {
-								format!("{client_id} ({ip})")
-							} else {
-								client_id
-							};
-
-							trace!("routed {:?}: {}", client_id, stream);
-							handle_stream(stream, client_id);
-						},
-					))
-					.await;
-
-					if let Err(e) = res {
-						error!("error while routing client: {:?}", e);
-					}
-				});
+		let incoming = match listener.accept().await {
+			Ok(incoming) => incoming,
+			Err(err) => {
+				error!("error while accepting client: {err:?}");
+				continue;
 			}
-			Err(e) => error!("error while accepting client: {:?}", e),
-		}
+		};
+
+		let handler = handler.clone();
+		tokio::spawn(async move {
+			let peer = incoming.peer().clone();
+			let res = async move {
+				let (stream, peer) = incoming.into_stream().await?;
+				handler(stream, peer).await
+			};
+			if let Err(err) = res.await {
+				error!("error while serving client {peer}: {err:?}");
+			}
+		});
 	}
 }
 
 #[doc(hidden)]
-fn handle_stream(stream: ServerRouteResult, id: String) {
-	tokio::spawn(async move {
-		CLIENTS.lock().await.insert(
-			id.clone(),
-			(Mutex::new(HashMap::new()), format!("{stream}")),
-		);
-		let res = match stream {
-			ServerRouteResult::Wisp {
-				stream,
-				has_ws_protocol,
-			} => Box::pin(handle_wisp(stream, has_ws_protocol, id.clone())).await,
-			ServerRouteResult::Wispnet { stream } => {
-				Box::pin(handle_wispnet(stream, id.clone())).await
-			}
-			ServerRouteResult::WsProxy { stream, path, udp } => {
-				Box::pin(handle_wsproxy(stream, id.clone(), path, udp)).await
-			}
-		};
-		if let Err(e) = res {
-			error!("error while handling client: {:?}", e);
-		}
-		CLIENTS.lock().await.remove(&id)
-	});
+async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
+	let Some(RouteResult { routed, real_ip }) = Box::pin(route::route(stream)).await? else {
+		return Ok(());
+	};
+
+	let guard = registry::register_client(routed.client_kind(), peer, real_ip);
+	let client = guard.entry().clone();
+	trace!(
+		"routed client {} from {} ({:?}): {}",
+		client.id,
+		client.peer,
+		client.ip,
+		client.kind
+	);
+
+	match routed {
+		Routed::Wisp { transport, v2 } => Box::pin(handle_wisp(transport, v2, client)).await,
+		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, client)).await,
+		Routed::WsProxy { ws, path, udp } => Box::pin(handle_wsproxy(ws, client, path, udp)).await,
+	}
 }

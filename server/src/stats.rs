@@ -1,9 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 use wisp_mux::packet::{ConnectPacket, StreamType};
 
-use crate::{CLIENTS, CONFIG};
+use crate::{
+	registry::{self, ClientEntry, StreamEntry},
+	CONFIG,
+};
 
 fn format_stream_type(stream_type: StreamType) -> &'static str {
 	match stream_type {
@@ -11,8 +14,12 @@ fn format_stream_type(stream_type: StreamType) -> &'static str {
 		StreamType::Udp => "udp",
 		#[cfg(feature = "twisp")]
 		StreamType::Other(crate::handle::wisp::twisp::STREAM_TYPE) => "twisp",
-		StreamType::Other(_) => unreachable!(),
+		StreamType::Other(_) => "unknown",
 	}
+}
+
+fn format_packet(packet: &ConnectPacket) -> String {
+	format!("{}:{}", packet.host, packet.port)
 }
 
 #[derive(Serialize)]
@@ -25,37 +32,92 @@ struct MemoryStats {
 	retained: usize,
 }
 
-#[derive(Serialize)]
-struct StreamStats {
-	stream_type: String,
-	requested: String,
-	resolved: String,
+#[derive(Serialize, Default)]
+struct TrafficStats {
+	up: u64,
+	down: u64,
 }
 
-impl From<(ConnectPacket, ConnectPacket)> for StreamStats {
-	fn from(value: (ConnectPacket, ConnectPacket)) -> Self {
+impl From<(u64, u64)> for TrafficStats {
+	fn from((up, down): (u64, u64)) -> Self {
+		Self { up, down }
+	}
+}
+
+#[derive(Serialize)]
+struct StreamStats {
+	#[serde(rename = "type")]
+	stream_type: &'static str,
+	requested: String,
+	resolved: String,
+	age_secs: u64,
+	#[serde(flatten)]
+	traffic: TrafficStats,
+}
+
+impl From<&StreamEntry> for StreamStats {
+	fn from(stream: &StreamEntry) -> Self {
 		Self {
-			stream_type: format_stream_type(value.0.stream_type).to_string(),
-			requested: format!("{}:{}", value.0.host, value.0.port),
-			resolved: format!("{}:{}", value.1.host, value.1.port),
+			stream_type: format_stream_type(stream.requested.stream_type),
+			requested: format_packet(&stream.requested),
+			resolved: format_packet(&stream.resolved),
+			age_secs: stream.since.elapsed().as_secs(),
+			traffic: stream.traffic.get().into(),
 		}
 	}
 }
 
 #[derive(Serialize)]
 struct ClientStats {
-	client_type: String,
+	kind: String,
+	addr: String,
+	ip: Option<String>,
+	user: Option<String>,
+	age_secs: u64,
+	#[serde(flatten)]
+	traffic: TrafficStats,
 	streams: HashMap<String, StreamStats>,
+	relayed: HashMap<String, StreamStats>,
+}
+
+impl From<&ClientEntry> for ClientStats {
+	fn from(client: &ClientEntry) -> Self {
+		let streams = |list: Vec<(uuid::Uuid, std::sync::Arc<StreamEntry>)>| {
+			list.into_iter()
+				.map(|(id, stream)| (id.to_string(), StreamStats::from(&*stream)))
+				.collect()
+		};
+		Self {
+			kind: client.kind.to_string(),
+			addr: client.peer.to_string(),
+			ip: client.ip.map(|x| x.to_string()),
+			user: client.user().map(|x| x.id.to_string()),
+			age_secs: client.since.elapsed().as_secs(),
+			traffic: client.traffic().into(),
+			streams: streams(client.streams()),
+			relayed: streams(client.relayed()),
+		}
+	}
+}
+
+#[derive(Serialize, Default)]
+struct UserStats {
+	clients: Vec<String>,
+	#[serde(flatten)]
+	traffic: TrafficStats,
 }
 
 #[derive(Serialize)]
 struct ServerStats {
 	config: String,
+	/// All traffic since startup.
+	totals: TrafficStats,
+	users: BTreeMap<String, UserStats>,
 	clients: HashMap<String, ClientStats>,
 	memory: MemoryStats,
 }
 
-pub async fn generate_stats() -> anyhow::Result<String> {
+pub fn generate_stats() -> anyhow::Result<String> {
 	use tikv_jemalloc_ctl::stats::{active, allocated, mapped, metadata, resident, retained};
 	tikv_jemalloc_ctl::epoch::advance()?;
 
@@ -68,30 +130,30 @@ pub async fn generate_stats() -> anyhow::Result<String> {
 		retained: retained::read()?,
 	};
 
-	let clients_locked = CLIENTS.lock().await;
+	let (entries, retired) = registry::snapshot();
 
-	let mut clients = HashMap::with_capacity(clients_locked.len());
-	for client in clients_locked.iter() {
-		clients.insert(
-			client.0.to_string(),
-			ClientStats {
-				client_type: client.1 .1.clone(),
-				streams: client
-					.1
-					 .0
-					.lock()
-					.await
-					.iter()
-					.map(|x| (x.0.to_string(), StreamStats::from(x.1.clone())))
-					.collect(),
-			},
-		);
+	let mut totals = TrafficStats::from(retired);
+	let mut users: BTreeMap<String, UserStats> = BTreeMap::new();
+	let mut clients = HashMap::with_capacity(entries.len());
+	for entry in &entries {
+		let stats = ClientStats::from(&**entry);
+
+		totals.up += stats.traffic.up;
+		totals.down += stats.traffic.down;
+		if let Some(user) = &stats.user {
+			let user = users.entry(user.clone()).or_default();
+			user.clients.push(entry.id.to_string());
+			user.traffic.up += stats.traffic.up;
+			user.traffic.down += stats.traffic.down;
+		}
+
+		clients.insert(entry.id.to_string(), stats);
 	}
-
-	drop(clients_locked);
 
 	let stats = ServerStats {
 		config: CONFIG.ser()?,
+		totals,
+		users,
 		clients,
 		memory,
 	};

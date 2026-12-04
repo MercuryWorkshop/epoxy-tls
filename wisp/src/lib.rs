@@ -6,17 +6,14 @@ use packet::WispVersion;
 use thiserror::Error as ErrorDerive;
 
 pub mod extensions;
-mod locked_sink;
 mod mux;
 pub mod packet;
 pub mod stream;
 pub mod timer;
+mod waiters;
 pub mod ws;
 
 pub use mux::*;
-
-use locked_sink::LockedWebSocketWrite;
-pub use locked_sink::{LockedSinkGuard, LockedWebSocketWriteGuard};
 
 pub const WISP_VERSION: WispVersion = WispVersion { major: 2, minor: 0 };
 
@@ -37,6 +34,9 @@ pub enum WispError {
 	/// The Wisp handshake timed out.
 	#[error("Handshake timed out")]
 	HandshakeTimedOut,
+	/// The multiplexor options were invalid.
+	#[error("Invalid multiplexor options: {0}")]
+	InvalidMuxOptions(&'static str),
 
 	/// The stream was closed already.
 	#[error("Stream already closed")]
@@ -44,6 +44,9 @@ pub enum WispError {
 	/// The max stream count was reached.
 	#[error("Maximum stream count reached")]
 	MaxStreamCountReached,
+	/// The flow control credits were exceeded.
+	#[error("Flow control exceeded")]
+	FlowControlExceeded,
 
 	/// Failed to parse bytes as UTF-8.
 	#[error("Invalid UTF-8: {0}")]

@@ -6,15 +6,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ed25519::{
-	signature::{Signer, Verifier},
 	Signature,
+	signature::{Signer, Verifier},
 };
 
-use crate::{
-	packet::CloseReason,
-	ws::{TransportRead, TransportWrite},
-	Role, WispError,
-};
+use crate::{Role, WispError, packet::CloseReason, ws::Transport};
 
 use super::{AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder};
 
@@ -148,8 +144,7 @@ impl ProtocolExtension for CertAuthProtocolExtension {
 
 	async fn handle_handshake(
 		&mut self,
-		_read: &mut dyn TransportRead,
-		_write: &mut dyn TransportWrite,
+		_transport: &mut dyn Transport,
 	) -> Result<Option<(CloseReason, WispError)>, WispError> {
 		match self {
 			Self::ServerReceived { valid } if !*valid => Ok(Some((

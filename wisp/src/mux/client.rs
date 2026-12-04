@@ -1,30 +1,29 @@
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 
-use futures::{channel::oneshot, SinkExt};
+use futures::{SinkExt, channel::oneshot};
 
 use crate::{
+	Role, WispError,
 	extensions::udp::UdpProtocolExtension,
 	mux::send_info_packet,
 	packet::{CloseReason, ConnectPacket, ContinuePacket, MaybeInfoPacket, Packet, StreamType},
 	stream::MuxStream,
-	timer::{NoTimer, Timer},
-	ws::{TransportRead, TransportReadExt, TransportWrite},
-	LockedWebSocketWrite, Role, WispError,
+	ws::{Transport, TransportExt},
 };
 
 use super::{
-	get_supported_extensions, handle_handshake,
+	Multiplexor, MultiplexorImpl, MuxOptions, MuxResult, WispHandshakeResult,
+	WispHandshakeResultKind, WispV2Handshake, get_supported_extensions, handle_handshake,
 	inner::{FlowControl, MultiplexorActor, StreamMap, WsEvent},
-	missing_required_extensions, validate_continue_packet, Multiplexor, MultiplexorImpl, MuxResult,
-	WispHandshakeResult, WispHandshakeResultKind, WispV2Handshake,
+	missing_required_extensions, validate_continue_packet,
 };
 
 pub(crate) struct ClientActor;
 
-impl<W: TransportWrite> MultiplexorActor<W> for ClientActor {
+impl MultiplexorActor for ClientActor {
 	fn handle_connect_packet(
 		&mut self,
-		_: crate::stream::MuxStream<W>,
+		_: crate::stream::MuxStream,
 		_: crate::packet::ConnectPacket,
 	) -> Result<(), WispError> {
 		Err(WispError::InvalidPacketType(0x01))
@@ -57,13 +56,13 @@ impl<W: TransportWrite> MultiplexorActor<W> for ClientActor {
 
 pub struct ClientImpl;
 
-impl<W: TransportWrite> MultiplexorImpl<W> for ClientImpl {
+impl MultiplexorImpl for ClientImpl {
 	type Actor = ClientActor;
+	const ROLE: Role = Role::Client;
 
-	async fn handshake<R: TransportRead>(
+	async fn handshake<T: Transport>(
 		&mut self,
-		rx: &mut R,
-		tx: &mut LockedWebSocketWrite<W>,
+		transport: &mut T,
 		v2: Option<WispV2Handshake>,
 		required: Vec<u8>,
 	) -> Result<WispHandshakeResult, WispError> {
@@ -73,13 +72,16 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ClientImpl {
 		}) = v2
 		{
 			// user asked for v2 client
-			let packet =
-				MaybeInfoPacket::decode(rx.next_erroring().await?, &mut builders, Role::Client)?;
+			let packet = MaybeInfoPacket::decode(
+				transport.next_erroring().await?,
+				&mut builders,
+				Role::Client,
+			)?;
 
 			match packet {
 				MaybeInfoPacket::Info(info) => {
 					// v2 server
-					
+
 					if let Some(closure) = closure {
 						(closure)(&mut builders).await?;
 					}
@@ -87,14 +89,12 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ClientImpl {
 					if let Some(missing) =
 						missing_required_extensions(Some(&info.extensions), required)
 					{
-						tx.lock().await;
-						let mut handle = tx.get_handle();
-						handle
+						transport
 							.send(
 								Packet::new_close(0, CloseReason::ExtensionsIncompatible).encode(),
 							)
 							.await?;
-						handle.close().await?;
+						transport.close().await?;
 
 						return Err(WispError::ExtensionsNotSupported(missing));
 					}
@@ -103,22 +103,21 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ClientImpl {
 						get_supported_extensions(info.extensions, &mut builders);
 
 					if let Some((close_reason, err)) =
-						handle_handshake(rx, tx, &mut supported_extensions).await?
+						handle_handshake(transport, &mut supported_extensions).await?
 					{
-						tx.lock().await;
-						let mut handle = tx.get_handle();
-						handle
+						transport
 							.send(Packet::new_close(0, close_reason).encode())
 							.await?;
-						handle.close().await?;
+						transport.close().await?;
 
 						return Err(err);
 					}
 
-					send_info_packet(tx, &mut builders, Role::Client).await?;
+					send_info_packet(transport, &mut builders, Role::Client).await?;
 
-					let buffer_size =
-						validate_continue_packet(&Packet::decode(rx.next_erroring().await?)?)?;
+					let buffer_size = validate_continue_packet(&Packet::decode(
+						transport.next_erroring().await?,
+					)?)?;
 
 					Ok(WispHandshakeResult {
 						kind: WispHandshakeResultKind::V2 {
@@ -150,7 +149,7 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ClientImpl {
 
 			// user asked for a v1 client
 			let buffer_size =
-				validate_continue_packet(&Packet::decode(rx.next_erroring().await?)?)?;
+				validate_continue_packet(&Packet::decode(transport.next_erroring().await?)?)?;
 
 			Ok(WispHandshakeResult {
 				kind: WispHandshakeResultKind::V1 { packet: None },
@@ -161,49 +160,25 @@ impl<W: TransportWrite> MultiplexorImpl<W> for ClientImpl {
 	}
 }
 
-impl<W: TransportWrite> Multiplexor<ClientImpl, W> {
+impl Multiplexor<ClientImpl> {
 	/// Create a new client side multiplexor.
 	///
 	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
 	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
 	/// extensions you require to be supported in the `required_extensions` array.
-	pub async fn new<R: TransportRead>(
-		rx: R,
-		tx: W,
-		wisp_v2: Option<WispV2Handshake>,
-		required_extensions: Vec<u8>,
-	) -> Result<MuxResult<ClientImpl, W>, WispError> {
-		Self::create::<R, NoTimer>(
-			rx,
-			tx,
-			wisp_v2,
-			required_extensions,
-			None,
-			ClientImpl,
-			ClientActor,
-		)
-		.await
-	}
-
-	/// Create a new client side multiplexor with a handshake timeout.
 	///
-	/// If `wisp_v2` is None a Wisp v1 connection is created, otherwise a Wisp v2 connection is created.
-	/// **It is not guaranteed that all extensions you specify are available.** You can specify the
-	/// extensions you require to be supported in the `required_extensions` array.
-	pub async fn with_timeout<R: TransportRead, T: Timer>(
-		rx: R,
-		tx: W,
-		timer: T,
-		timeout: Duration,
+	/// `opts` should usually start from [`MuxOptions::client`].
+	pub async fn new<T: Transport>(
+		transport: T,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
-	) -> Result<MuxResult<ClientImpl, W>, WispError> {
+		opts: MuxOptions,
+	) -> Result<MuxResult<ClientImpl>, WispError> {
 		Self::create(
-			rx,
-			tx,
+			transport,
 			wisp_v2,
 			required_extensions,
-			Some((timer, timeout)),
+			opts,
 			ClientImpl,
 			ClientActor,
 		)
@@ -216,8 +191,8 @@ impl<W: TransportWrite> Multiplexor<ClientImpl, W> {
 		stream_type: StreamType,
 		host: String,
 		port: u16,
-	) -> Result<MuxStream<W>, WispError> {
-		if self.actor_tx.is_disconnected() {
+	) -> Result<MuxStream, WispError> {
+		if self.closed.load(Ordering::SeqCst) {
 			return Err(WispError::MuxTaskEnded);
 		}
 
@@ -244,6 +219,10 @@ impl<W: TransportWrite> Multiplexor<ClientImpl, W> {
 			))
 			.await
 			.map_err(|_| WispError::MuxMessageFailedToSend)?;
+		// recheck after the send just in case
+		if self.closed.load(Ordering::SeqCst) {
+			return Err(WispError::MuxTaskEnded);
+		}
 		rx.await.map_err(|_| WispError::MuxMessageFailedToRecv)?
 	}
 }

@@ -1,31 +1,34 @@
-mod client;
-pub(crate) mod inner;
-mod server;
 use std::{
-	future::Future,
-	pin::{pin, Pin},
-	time::Duration,
+	future::{Future, poll_fn},
+	pin::{Pin, pin},
+	sync::{Arc, atomic::AtomicBool},
 };
 
 use futures::{
-	future::{select, Either},
 	SinkExt,
+	future::{Either, select},
 };
-use inner::{MultiplexorActor, MuxInner, WsEvent};
+
+mod client;
+pub(crate) mod inner;
+mod options;
+mod server;
+pub(crate) mod stream_chan;
 
 pub use client::ClientImpl;
+use inner::{MultiplexorActor, MuxInner, WsEvent};
+pub use options::{FlowControlBehavior, MuxOptions};
 pub use server::ServerImpl;
 
-pub type ServerMux<W> = Multiplexor<ServerImpl<W>, W>;
-pub type ClientMux<W> = Multiplexor<ClientImpl, W>;
+pub type ServerMux = Multiplexor<ServerImpl>;
+pub type ClientMux = Multiplexor<ClientImpl>;
 
 use crate::{
-	extensions::{udp::UdpProtocolExtension, AnyProtocolExtension, AnyProtocolExtensionBuilder},
+	Role, WISP_VERSION, WispError,
+	extensions::{AnyProtocolExtension, AnyProtocolExtensionBuilder, udp::UdpProtocolExtension},
 	inner::MuxInnerResult,
 	packet::{CloseReason, InfoPacket, Packet, PacketType},
-	timer::Timer,
-	ws::{TransportRead, TransportWrite},
-	LockedWebSocketWrite, LockedWebSocketWriteGuard, Role, WispError, WISP_VERSION,
+	ws::Transport,
 };
 
 struct WispHandshakeResult {
@@ -52,25 +55,21 @@ impl WispHandshakeResultKind {
 	}
 }
 
-async fn handle_handshake<R: TransportRead, W: TransportWrite>(
-	read: &mut R,
-	write: &mut LockedWebSocketWrite<W>,
+async fn handle_handshake<T: Transport>(
+	transport: &mut T,
 	extensions: &mut [AnyProtocolExtension],
 ) -> Result<Option<(CloseReason, WispError)>, WispError> {
-	write.lock().await;
-	let mut handle = write.get_handle();
 	for extension in extensions {
-		if let Some(reason) = extension.handle_handshake(read, &mut handle).await? {
+		if let Some(reason) = extension.handle_handshake(transport).await? {
 			return Ok(Some(reason));
 		}
 	}
-	drop(handle);
 
 	Ok(None)
 }
 
-async fn send_info_packet<W: TransportWrite>(
-	write: &mut LockedWebSocketWrite<W>,
+async fn send_info_packet<T: Transport>(
+	transport: &mut T,
 	builders: &mut [AnyProtocolExtensionBuilder],
 	role: Role,
 ) -> Result<(), WispError> {
@@ -85,11 +84,7 @@ async fn send_info_packet<W: TransportWrite>(
 	}
 	.encode();
 
-	write.lock().await;
-	let ret = write.get().send(packet).await;
-	write.unlock();
-
-	ret
+	transport.send(packet).await
 }
 
 fn validate_continue_packet(packet: &Packet) -> Result<u32, WispError> {
@@ -126,69 +121,69 @@ fn missing_required_extensions(
 	(!missing.is_empty()).then_some(missing)
 }
 
-trait MultiplexorImpl<W: TransportWrite> {
-	type Actor: MultiplexorActor<W> + 'static;
+trait MultiplexorImpl {
+	type Actor: MultiplexorActor + 'static;
+	const ROLE: Role;
 
-	async fn handshake<R: TransportRead>(
+	async fn handshake<T: Transport>(
 		&mut self,
-		rx: &mut R,
-		tx: &mut LockedWebSocketWrite<W>,
+		transport: &mut T,
 		v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
 	) -> Result<WispHandshakeResult, WispError>;
 }
 
 #[expect(private_bounds)]
-pub struct Multiplexor<M: MultiplexorImpl<W>, W: TransportWrite> {
+pub struct Multiplexor<M: MultiplexorImpl> {
 	mux: M,
 
 	downgraded: bool,
 	supported_extensions: Vec<AnyProtocolExtension>,
 
-	actor_tx: flume::Sender<WsEvent<W>>,
-	tx: LockedWebSocketWrite<W>,
+	actor_tx: flume::Sender<WsEvent>,
+	closed: Arc<AtomicBool>,
 }
 
 #[expect(private_bounds)]
-impl<M: MultiplexorImpl<W>, W: TransportWrite> Multiplexor<M, W> {
-	async fn create<R, T>(
-		mut rx: R,
-		tx: W,
+impl<M: MultiplexorImpl> Multiplexor<M> {
+	async fn create<RW: Transport>(
+		mut transport: RW,
 		wisp_v2: Option<WispV2Handshake>,
 		required_extensions: Vec<u8>,
-		timer: Option<(T, Duration)>,
+		opts: MuxOptions,
 		mut muxer: M,
 		actor: M::Actor,
-	) -> Result<MuxResult<M, W>, WispError>
-	where
-		R: TransportRead,
-		T: Timer,
-	{
-		let mut tx = LockedWebSocketWrite::new(tx);
-		let handshake_result = if let Some((mut timer, duration)) = timer {
-			match select(
-				pin!(muxer.handshake(&mut rx, &mut tx, wisp_v2, required_extensions)),
-				pin!(timer.sleep(duration)),
-			)
-			.await
-			{
-				Either::Left((ret, _)) => ret?,
-				Either::Right(_) => return Err(WispError::HandshakeTimedOut),
+	) -> Result<MuxResult<M>, WispError> {
+		opts.validate(M::ROLE)?;
+
+		let sleep = opts
+			.handshake_timeout
+			.zip(opts.timer.as_ref())
+			.map(|(duration, timer)| timer.sleep(duration));
+		let handshake_result = {
+			let handshake = pin!(muxer.handshake(&mut transport, wisp_v2, required_extensions));
+			if let Some(mut sleep) = sleep {
+				match select(handshake, poll_fn(|cx| sleep.as_mut().poll_elapsed(cx))).await {
+					Either::Left((ret, _)) => ret?,
+					Either::Right(_) => return Err(WispError::HandshakeTimedOut),
+				}
+			} else {
+				handshake.await?
 			}
-		} else {
-			muxer
-				.handshake(&mut rx, &mut tx, wisp_v2, required_extensions)
-				.await?
 		};
 		let (extensions, extra_packet) = handshake_result.kind.into_parts();
 
-		let MuxInnerResult { mux, actor_tx } = MuxInner::new(
-			rx,
-			tx.clone(),
+		let MuxInnerResult {
+			mux,
+			actor_tx,
+			closed,
+		} = MuxInner::new(
+			transport,
 			actor,
 			extra_packet,
 			extensions.clone(),
 			handshake_result.buffer_size,
+			opts,
 		);
 
 		Ok((
@@ -199,7 +194,7 @@ impl<M: MultiplexorImpl<W>, W: TransportWrite> Multiplexor<M, W> {
 				supported_extensions: extensions,
 
 				actor_tx,
-				tx,
+				closed,
 			},
 			Box::pin(mux.into_future()),
 		))
@@ -226,17 +221,6 @@ impl<M: MultiplexorImpl<W>, W: TransportWrite> Multiplexor<M, W> {
 			.iter()
 			.map(|x| x.get_id())
 			.collect()
-	}
-
-	/// Get a locked guard to the write half of the websocket.
-	pub async fn lock_ws(&self) -> Result<LockedWebSocketWriteGuard<W>, WispError> {
-		if self.actor_tx.is_disconnected() {
-			Err(WispError::WsImplSocketClosed)
-		} else {
-			let mut cloned = self.tx.clone();
-			cloned.lock().await;
-			Ok(cloned.get_guard())
-		}
 	}
 
 	async fn close_internal(&self, reason: Option<CloseReason>) -> Result<(), WispError> {
@@ -276,8 +260,7 @@ pub type MultiplexorActorFuture = Pin<Box<dyn Future<Output = Result<(), WispErr
 
 /// Result of creating a multiplexor. Helps require protocol extensions.
 #[expect(private_bounds, type_alias_bounds)]
-pub type MuxResult<M: MultiplexorImpl<W>, W: TransportWrite> =
-	(Multiplexor<M, W>, MultiplexorActorFuture);
+pub type MuxResult<M: MultiplexorImpl> = (Multiplexor<M>, MultiplexorActorFuture);
 
 /// Wisp V2 middleware closure.
 pub type WispV2Middleware = dyn for<'a> Fn(

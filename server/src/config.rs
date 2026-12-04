@@ -3,15 +3,16 @@ use std::{
 	net::{IpAddr, SocketAddr, ToSocketAddrs},
 	ops::RangeInclusive,
 	path::PathBuf,
+	sync::{Arc, LazyLock},
+	time::Duration,
 };
 
 use anyhow::bail;
 use cfg_if::cfg_if;
 use clap::{Parser, ValueEnum};
-use lazy_static::lazy_static;
 use log::LevelFilter;
 use regex::RegexSet;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use wisp_mux::{
 	extensions::{
 		cert::{CertAuthProtocolExtension, CertAuthProtocolExtensionBuilder},
@@ -20,7 +21,8 @@ use wisp_mux::{
 		udp::UdpProtocolExtensionBuilder,
 		AnyProtocolExtensionBuilder,
 	},
-	WispV2Handshake,
+	timer::TokioTimer,
+	MuxOptions, WispV2Handshake,
 };
 
 use crate::{handle::wisp::utils::get_certificates_from_paths, CLI, CONFIG, RESOLVER};
@@ -100,6 +102,19 @@ pub enum StatsEndpoint {
 	SeparateServer(BindAddr),
 }
 
+/// The header the proxy in front of the server puts the client address in.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RealIpHeader {
+	/// `X-Forwarded-For`, taking the entry `real_ip_trusted_hops` from the right. Entries a
+	/// client sends itself end up further left, so this holds whatever the client sends.
+	#[default]
+	XForwardedFor,
+	/// `X-Real-IP`, as a whole. Only safe if the proxy always sets it, replacing any the client
+	/// sent: otherwise the client picks the address it is limited and counted under.
+	XRealIp,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -119,13 +134,26 @@ pub struct ServerConfig {
 	/// Where to listen for stats requests over HTTP.
 	pub stats_endpoint: Option<StatsEndpoint>,
 
-	/// Whether or not to search for the x-real-ip or x-forwarded-for headers.
+	/// Whether to take the client address from `real_ip_header`, set by a proxy in front of the
+	/// server. Clients are limited and counted by this address.
 	pub use_real_ip_headers: bool,
+	/// Which header to take the client address from. The other one is ignored.
+	pub real_ip_header: RealIpHeader,
+	/// Number of trusted proxies that append to X-Forwarded-For between the client and this
+	/// server, not counting the one that connects to us. The client address is taken this many
+	/// entries from the right (0 = the last entry). Unused with `x-real-ip`.
+	pub real_ip_trusted_hops: usize,
+	/// IPv6 clients are grouped into one user (for limits and stats) per prefix of this many
+	/// bits, since a single client usually controls a whole /64. At most 128.
+	pub ipv6_user_prefix: u8,
 	/// String sent to a request that is not a websocket upgrade request.
 	pub non_ws_response: String,
 
 	/// Max WebSocket message size that can be recieved.
 	pub max_message_size: usize,
+	/// Seconds between WebSocket pings sent to wisp clients, which keep proxies in front of the
+	/// server (and clients) from closing connections that have gone idle. Unset to send none.
+	pub websocket_keepalive: Option<u64>,
 
 	/// Server log level.
 	pub log_level: LevelFilter,
@@ -151,6 +179,27 @@ pub enum ProtocolExtensionAuth {
 	Password,
 	/// Wisp version 2 certificate authentication protocol extension.
 	Certificate,
+}
+
+/// Accepts integers, and floats as older configs wrote them (`inf` meaning no limit).
+#[doc(hidden)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn de_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum Limit {
+		Int(u64),
+		Float(f64),
+	}
+
+	Ok(match Option::<Limit>::deserialize(deserializer)? {
+		Some(Limit::Int(0)) => return Err(D::Error::custom("limit must be positive")),
+		Some(Limit::Int(x)) => Some(x),
+		Some(Limit::Float(x)) if x.is_infinite() && x > 0.0 => None,
+		Some(Limit::Float(x)) if x >= 1.0 => Some(x.round() as u64),
+		Some(Limit::Float(_)) => return Err(D::Error::custom("limit must be positive")),
+		None => None,
+	})
 }
 
 #[doc(hidden)]
@@ -183,12 +232,14 @@ pub struct WispConfig {
 	/// Handshake timeout length in seconds
 	pub handshake_timeout: Option<u64>,
 
-	#[cfg(feature = "speed-limit")]
-	/// Read limit in bytes/second for all streams in a wisp connection.
-	pub read_limit: f64,
-	#[cfg(feature = "speed-limit")]
-	/// Write limit in bytes/second for all streams in a wisp connection.
-	pub write_limit: f64,
+	/// Download limit (upstream → client) in bytes/second, shared by all wisp and wsproxy
+	/// streams of a user. Users are password-extension users, else client IPs, else single
+	/// clients. Unset for no limit.
+	#[serde(deserialize_with = "de_limit", skip_serializing_if = "Option::is_none")]
+	pub read_limit: Option<u64>,
+	/// Upload limit (client → upstream) in bytes/second, shared like `read_limit`.
+	#[serde(deserialize_with = "de_limit", skip_serializing_if = "Option::is_none")]
+	pub write_limit: Option<u64>,
 
 	#[serde(skip_serializing_if = "HashMap::is_empty")]
 	/// Wisp version 2 password authentication extension username/passwords.
@@ -209,8 +260,19 @@ pub struct WispConfig {
 pub struct StreamConfig {
 	/// Whether or not to enable TCP nodelay.
 	pub tcp_nodelay: bool,
-	/// Buffer size of reads from TCP sockets.
+	/// Size of the largest read from a TCP upstream, which is also the most data sent to the
+	/// client in one packet. Reads start small and grow to this on streams that keep them full.
 	pub buffer_size: usize,
+	/// Whether or not to close a TCP upstream with a reset when the client closes its stream. A
+	/// socket that is closed normally from this end holds its local port for a minute more
+	/// (`TIME_WAIT`), which makes new connections slow or impossible when streams to one
+	/// destination are opened and closed quickly; a reset lets go of the port at once. The
+	/// upstream is sent the end of the stream first and the reset after it, and only once it
+	/// has acknowledged everything the client sent (otherwise the close is a normal one), so no
+	/// data is lost on the way. An upstream that goes on to write to the stream gets an error,
+	/// and systems other than Linux may report the reset instead of the end of the stream.
+	/// Linux only.
+	pub reset_on_close: bool,
 
 	/// Whether or not to allow Wisp clients to create UDP streams.
 	pub allow_udp: bool,
@@ -288,36 +350,37 @@ struct ConfigCache {
 	pub socks5_server: Option<SocketAddr>,
 }
 
-lazy_static! {
-	#[doc(hidden)]
-	static ref CONFIG_CACHE: ConfigCache = {
-		ConfigCache {
-			allowed_ports: CONFIG
-				.stream
-				.allow_ports
-				.iter()
-				.map(|x| x[0]..=x[1])
-				.collect(),
-			blocked_ports: CONFIG
-				.stream
-				.block_ports
-				.iter()
-				.map(|x| x[0]..=x[1])
-				.collect(),
+#[doc(hidden)]
+static CONFIG_CACHE: LazyLock<ConfigCache> = LazyLock::new(|| ConfigCache {
+	allowed_ports: CONFIG
+		.stream
+		.allow_ports
+		.iter()
+		.map(|x| x[0]..=x[1])
+		.collect(),
+	blocked_ports: CONFIG
+		.stream
+		.block_ports
+		.iter()
+		.map(|x| x[0]..=x[1])
+		.collect(),
 
-			allowed_hosts: RegexSet::new(&CONFIG.stream.allow_hosts).unwrap(),
-			blocked_hosts: RegexSet::new(&CONFIG.stream.block_hosts).unwrap(),
+	allowed_hosts: RegexSet::new(&CONFIG.stream.allow_hosts).unwrap(),
+	blocked_hosts: RegexSet::new(&CONFIG.stream.block_hosts).unwrap(),
 
-			allowed_tcp_hosts: RegexSet::new(&CONFIG.stream.allow_tcp_hosts).unwrap(),
-			blocked_tcp_hosts: RegexSet::new(&CONFIG.stream.block_tcp_hosts).unwrap(),
+	allowed_tcp_hosts: RegexSet::new(&CONFIG.stream.allow_tcp_hosts).unwrap(),
+	blocked_tcp_hosts: RegexSet::new(&CONFIG.stream.block_tcp_hosts).unwrap(),
 
-			allowed_udp_hosts: RegexSet::new(&CONFIG.stream.allow_udp_hosts).unwrap(),
-			blocked_udp_hosts: RegexSet::new(&CONFIG.stream.block_udp_hosts).unwrap(),
+	allowed_udp_hosts: RegexSet::new(&CONFIG.stream.allow_udp_hosts).unwrap(),
+	blocked_udp_hosts: RegexSet::new(&CONFIG.stream.block_udp_hosts).unwrap(),
 
-			socks5_server: CONFIG.stream.socks5_server.as_ref().map(|x| x.to_socket_addrs().expect("failed to resolve socks5 server").next().expect("failed to resolve socks5 server")),
-		}
-	};
-}
+	socks5_server: CONFIG.stream.socks5_server.as_ref().map(|x| {
+		x.to_socket_addrs()
+			.expect("failed to resolve socks5 server")
+			.next()
+			.expect("failed to resolve socks5 server")
+	}),
+});
 
 #[doc(hidden)]
 pub async fn validate_config_cache() {
@@ -325,6 +388,14 @@ pub async fn validate_config_cache() {
 	let _ = CONFIG_CACHE.allowed_ports;
 	// validates wisp config
 	CONFIG.wisp.to_opts().await.unwrap();
+	assert!(
+		CONFIG.server.ipv6_user_prefix <= 128,
+		"server.ipv6_user_prefix must be at most 128"
+	);
+	assert!(
+		CONFIG.server.websocket_keepalive != Some(0),
+		"server.websocket_keepalive must be positive"
+	);
 	// constructs resolver
 	RESOLVER.clear_cache();
 }
@@ -358,9 +429,13 @@ impl Default for ServerConfig {
 			stats_endpoint: None,
 
 			use_real_ip_headers: false,
+			real_ip_header: RealIpHeader::default(),
+			real_ip_trusted_hops: 0,
+			ipv6_user_prefix: 64,
 			non_ws_response: ":3".to_string(),
 
 			max_message_size: 64 * 1024,
+			websocket_keepalive: None,
 
 			log_level: LevelFilter::Info,
 			runtime: RuntimeFlavor::default(),
@@ -377,10 +452,8 @@ impl Default for WispConfig {
 
 			handshake_timeout: None,
 
-			#[cfg(feature = "speed-limit")]
-			read_limit: f64::INFINITY,
-			#[cfg(feature = "speed-limit")]
-			write_limit: f64::INFINITY,
+			read_limit: None,
+			write_limit: None,
 
 			wisp_v2: true,
 			extensions: vec![ProtocolExtension::Udp, ProtocolExtension::Motd],
@@ -403,7 +476,18 @@ impl WispConfig {
 	}
 
 	#[doc(hidden)]
-	pub async fn to_opts(&self) -> anyhow::Result<(Option<WispV2Handshake>, Vec<u8>, u32)> {
+	/// Apply the configured buffer size and handshake timeout to `base`.
+	pub fn mux_options(&self, base: MuxOptions) -> MuxOptions {
+		let opts = base.with_buffer_size(self.buffer_size);
+		if let Some(timeout) = self.handshake_timeout {
+			opts.with_timer(Arc::new(TokioTimer))
+				.with_handshake_timeout(Duration::from_secs(timeout))
+		} else {
+			opts
+		}
+	}
+
+	pub async fn to_opts(&self) -> anyhow::Result<(Option<WispV2Handshake>, Vec<u8>)> {
 		if self.wisp_v2 {
 			let mut extensions: Vec<AnyProtocolExtensionBuilder> = Vec::new();
 			let mut required_extensions: Vec<u8> = Vec::new();
@@ -447,17 +531,13 @@ impl WispConfig {
 				None => {}
 			}
 
-			Ok((
-				Some(WispV2Handshake::new(extensions)),
-				required_extensions,
-				self.buffer_size,
-			))
+			Ok((Some(WispV2Handshake::new(extensions)), required_extensions))
 		} else {
 			if self.certificate_extension_required || self.password_extension_required {
 				bail!("certificate/password extension cannot be required without wisp v2");
 			}
 
-			Ok((None, vec![], self.buffer_size))
+			Ok((None, vec![]))
 		}
 	}
 }
@@ -466,7 +546,8 @@ impl Default for StreamConfig {
 	fn default() -> Self {
 		Self {
 			tcp_nodelay: true,
-			buffer_size: 128 * 1024,
+			buffer_size: 64 * 1024,
+			reset_on_close: false,
 
 			allow_udp: true,
 			allow_wsproxy_udp: false,

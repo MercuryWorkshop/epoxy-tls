@@ -3,441 +3,211 @@ pub mod twisp;
 pub mod utils;
 pub mod wispnet;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use anyhow::{bail, Context};
-use cfg_if::cfg_if;
+use anyhow::Context;
 use event_listener::Event;
-use futures_util::{future::Either, FutureExt, SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, Stream, TryStreamExt};
 use log::{debug, trace};
-use tokio::{
-	io::{AsyncWriteExt, BufReader},
-	net::TcpStream,
-	select,
-	task::JoinSet,
-	time::interval,
-};
-use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
-use uuid::Uuid;
+use tokio::select;
 use wisp_mux::{
+	extensions::{password::PasswordProtocolExtension, ProtocolExtensionListExt},
 	packet::{CloseReason, ConnectPacket},
-	stream::MuxStream,
-	timer::TokioTimer,
-	ServerMux,
+	stream::{MuxStream, MuxStreamCloser},
+	MuxOptions, ServerMux,
 };
-use wispnet::route_wispnet;
 
 use crate::{
-	route::{WispResult, WispStreamWrite, WispWsStreamWrite},
-	stream::{ClientStream, ResolvedPacket},
-	CLIENTS, CONFIG,
+	forward::{forward, ForwardEnd, Frontend},
+	registry::ClientEntry,
+	task_set::TaskSet,
+	transport::WispTransport,
+	upstream::{self, ConnectError},
+	CONFIG,
 };
 
-async fn copy_fast(
-	mux: MuxStream<WispStreamWrite>,
-	tcp: TcpStream,
-	#[cfg(feature = "speed-limit")] read_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-	#[cfg(feature = "speed-limit")] write_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-) -> std::io::Result<()> {
-	let (muxrx, muxtx) = mux.into_async_rw().into_split();
-	let mut muxrx = muxrx.compat();
-	let mut muxtx = muxtx.compat_write();
-
-	let (tcprx, tcptx) = tcp.into_split();
-
-	#[cfg(feature = "speed-limit")]
-	let tcprx = read_limit.limit(tcprx);
-	#[cfg(feature = "speed-limit")]
-	let mut tcptx = write_limit.limit(tcptx);
-	#[cfg(not(feature = "speed-limit"))]
-	let mut tcptx = tcptx;
-
-	let mut tcprx = BufReader::with_capacity(CONFIG.stream.buffer_size, tcprx);
-
-	select! {
-		x = tokio::io::copy_buf(&mut muxrx, &mut tcptx) => x?,
-		x = tokio::io::copy(&mut tcprx, &mut muxtx) => x?,
-	};
-
-	Ok(())
+/// State shared by every stream of one wisp connection.
+pub struct WispCtx {
+	pub client: Arc<ClientEntry>,
+	/// Notified when the connection is shutting down.
+	pub shutdown: Event,
+	#[cfg(feature = "twisp")]
+	pub twisp: twisp::TwispMap,
 }
 
-async fn resolve_stream(
-	connect: ConnectPacket,
-	muxstream: &MuxStream<WispStreamWrite>,
-) -> Option<(ConnectPacket, ConnectPacket, ClientStream)> {
-	let requested_stream = connect.clone();
-
-	let Ok(resolved) = ClientStream::resolve(connect).await else {
-		let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-		return None;
-	};
-	let (stream, resolved_stream) = match resolved {
-		ResolvedPacket::Valid(connect) => {
-			let resolved = connect.clone();
-			let Ok(stream) = ClientStream::connect(connect).await else {
-				let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-				return None;
-			};
-			(stream, resolved)
+impl ConnectError {
+	fn close_reason(&self) -> CloseReason {
+		match self {
+			Self::Blocked => CloseReason::ServerStreamBlockedAddress,
+			Self::Invalid => CloseReason::ServerStreamInvalidInfo,
+			Self::Unreachable | Self::Failed(_) => CloseReason::ServerStreamUnreachable,
 		}
-		ResolvedPacket::ValidWispnet(server, connect) => {
-			let resolved = connect.clone();
-			let Ok(stream) = route_wispnet(server, connect).await else {
-				let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-				return None;
-			};
-			(stream, resolved)
-		}
-		ResolvedPacket::NoResolvedAddrs => {
-			let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-			return None;
-		}
-		ResolvedPacket::Blocked => {
-			let _ = muxstream
-				.close(CloseReason::ServerStreamBlockedAddress)
-				.await;
-			return None;
-		}
-		ResolvedPacket::Invalid => {
-			let _ = muxstream.close(CloseReason::ServerStreamInvalidInfo).await;
-			return None;
-		}
-	};
-
-	Some((requested_stream, resolved_stream, stream))
+	}
 }
 
-async fn forward_stream(
-	muxstream: MuxStream<WispStreamWrite>,
-	stream: ClientStream,
-	resolved_stream: ConnectPacket,
-	uuid: Uuid,
-	#[cfg(feature = "twisp")] twisp_map: twisp::TwispMap,
-	#[cfg(feature = "speed-limit")] read_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-	#[cfg(feature = "speed-limit")] write_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-) {
-	match stream {
-		ClientStream::Tcp(stream) => {
-			let closer = muxstream.get_close_handle();
-
-			let ret: anyhow::Result<()> = async {
-				copy_fast(
-					muxstream,
-					stream,
-					#[cfg(feature = "speed-limit")]
-					read_limit,
-					#[cfg(feature = "speed-limit")]
-					write_limit,
-				)
-				.await?;
-				Ok(())
-			}
-			.await;
-
-			match ret {
-				Ok(()) => {
-					let _ = closer.close(CloseReason::Voluntary).await;
-				}
-				Err(_) => {
-					let _ = closer.close(CloseReason::Unexpected).await;
-				}
-			}
-		}
-		ClientStream::Udp(stream) => {
-			let closer = muxstream.get_close_handle();
-			let (mut read, write) = muxstream.into_split();
-			let mut write = write.into_async_write().compat_write();
-
-			let ret: anyhow::Result<()> = async move {
-				let mut data = vec![0u8; 65507];
-				loop {
-					select! {
-						size = stream.recv(&mut data) => {
-							let size = size?;
-							write.write_all(&data[..size]).await?;
-						}
-						data = read.next() => {
-							if let Some(data) = data.transpose()? {
-								stream.send(&data).await?;
-							} else {
-								break Ok(());
-							}
-						}
-					}
-				}
-			}
-			.await;
-
-			match ret {
-				Ok(()) => {
-					let _ = closer.close(CloseReason::Voluntary).await;
-				}
-				Err(_) => {
-					let _ = closer.close(CloseReason::Unexpected).await;
-				}
-			}
-		}
-		ClientStream::UdpSocks5(stream, target) => {
-			let closer = muxstream.get_close_handle();
-			let (mut read, write) = muxstream.into_split();
-			let mut write = write.into_async_write().compat_write();
-
-			let ret: anyhow::Result<()> = async move {
-				let mut data = vec![0u8; 65507];
-				loop {
-					select! {
-						size = stream.recv_from(&mut data) => {
-							let (size, new_target) = size?;
-							if new_target != target {
-								bail!("target changed while forwarding udp to {target} over socks5");
-							}
-							write.write_all(&data[..size]).await?;
-						}
-						data = read.next() => {
-							if let Some(data) = data.transpose()? {
-								stream.send_to(&data, target.clone()).await?;
-							} else {
-								break Ok(());
-							}
-						}
-					}
-				}
-			}
-			.await;
-
-			match ret {
-				Ok(()) => {
-					let _ = closer.close(CloseReason::Voluntary).await;
-				}
-				Err(_) => {
-					let _ = closer.close(CloseReason::Unexpected).await;
-				}
-			}
-		}
-		#[cfg(feature = "twisp")]
-		ClientStream::Pty(cmd, pty) => {
-			let closer = muxstream.get_close_handle();
-			let id = muxstream.get_stream_id();
-			let (mut rx, mut tx) = muxstream.into_async_rw().into_split();
-
-			match twisp::handle_twisp(id, &mut rx, &mut tx, twisp_map.clone(), pty, cmd).await {
-				Ok(()) => {
-					let _ = closer.close(CloseReason::Voluntary).await;
-				}
-				Err(_) => {
-					let _ = closer.close(CloseReason::Unexpected).await;
-				}
-			}
-		}
-		ClientStream::Wispnet(stream, mux_id) => {
-			Box::pin(wispnet::handle_stream(
-				muxstream,
-				stream,
-				mux_id,
-				uuid,
-				resolved_stream,
-				#[cfg(feature = "speed-limit")]
-				read_limit,
-				#[cfg(feature = "speed-limit")]
-				write_limit,
-			))
-			.await;
-		}
-		ClientStream::NoResolvedAddrs => {
-			let _ = muxstream.close(CloseReason::ServerStreamUnreachable).await;
-		}
-		ClientStream::Invalid => {
-			let _ = muxstream.close(CloseReason::ServerStreamInvalidInfo).await;
-		}
-		ClientStream::Blocked => {
-			let _ = muxstream
-				.close(CloseReason::ServerStreamBlockedAddress)
-				.await;
-		}
-	};
+/// A wisp stream as the client side of a forward.
+struct WispFrontend {
+	stream: Option<MuxStream>,
+	closer: MuxStreamCloser,
 }
 
-async fn handle_stream(
-	connect: ConnectPacket,
-	muxstream: MuxStream<WispStreamWrite>,
-	id: String,
-	event: Arc<Event>,
-	#[cfg(feature = "twisp")] twisp_map: twisp::TwispMap,
-	#[cfg(feature = "speed-limit")] read_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-	#[cfg(feature = "speed-limit")] write_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-) {
-	let Some((requested_stream, resolved_stream, stream)) =
-		resolve_stream(connect, &muxstream).await
-	else {
-		// muxstream was closed
-		return;
-	};
-
-	let uuid = Uuid::new_v4();
-
-	debug!(
-		"new stream created for client id {:?}: (stream uuid {:?}) {:?} {:?}",
-		id, uuid, requested_stream, resolved_stream
-	);
-
-	if let Some(client) = CLIENTS.lock().await.get(&id) {
-		client
-			.0
-			.lock()
-			.await
-			.insert(uuid, (requested_stream, resolved_stream.clone()));
+impl WispFrontend {
+	fn new(stream: MuxStream) -> Self {
+		Self {
+			closer: stream.get_close_handle(),
+			stream: Some(stream),
+		}
 	}
 
-	let forward_fut = forward_stream(
-		muxstream,
+	fn take(&mut self) -> MuxStream {
+		self.stream.take().expect("wisp frontend was already split")
+	}
+}
+
+impl Frontend for WispFrontend {
+	// the multiplexor writes out what is queued for it without being asked
+	const NEEDS_FLUSH: bool = false;
+
+	fn messages(
+		&mut self,
+	) -> (
+		impl Stream<Item = anyhow::Result<bytes::Bytes>> + Send + Unpin + '_,
+		impl Sink<bytes::Bytes, Error = anyhow::Error> + Send + Unpin + '_,
+	) {
+		let (rx, tx) = self.take().into_split();
+		(
+			rx.map_err(anyhow::Error::from),
+			tx.sink_map_err(anyhow::Error::from),
+		)
+	}
+
+	async fn finish(mut self, end: ForwardEnd) {
+		let reason = match end {
+			ForwardEnd::Done => CloseReason::Voluntary,
+			ForwardEnd::Closed(reason) => reason,
+			ForwardEnd::Failed(_) => CloseReason::Unexpected,
+		};
+		let _ = self.closer.close(reason).await;
+	}
+}
+
+async fn serve_mux_stream(ctx: Arc<WispCtx>, connect: ConnectPacket, mut stream: MuxStream) {
+	let client = &ctx.client;
+
+	let requested = connect.clone();
+	let upstream = match upstream::connect(connect).await {
+		Ok(upstream) => upstream,
+		Err(err) => {
+			debug!("failed to connect stream for client {}: {err}", client.id);
+			let _ = stream.close(err.close_reason()).await;
+			return;
+		}
+	};
+
+	let handle = client.open_stream(requested, &upstream);
+	debug!(
+		"new stream {} for client {}: {:?} {:?}",
+		handle.id(),
+		client.id,
+		handle.entry().requested,
+		upstream.resolved
+	);
+
+	let work = async {
+		match upstream.kind {
+			#[cfg(feature = "twisp")]
+			upstream::UpstreamKind::Pty(child, pty) => {
+				twisp::serve(stream, child, pty, &ctx.twisp, &handle).await;
+			}
+			kind => forward(kind, WispFrontend::new(stream), &handle).await,
+		}
+	};
+
+	select! {
+		() = work => {},
+		() = ctx.shutdown.listen() => {},
+	}
+
+	debug!(
+		"stream {} disconnected for client {}",
+		handle.id(),
+		client.id
+	);
+}
+
+/// The authenticated password-extension user, if any. Invalid credentials fail the handshake.
+fn password_user(mux: &ServerMux) -> Option<String> {
+	match mux
+		.get_extensions()
+		.find_extension::<PasswordProtocolExtension>()?
+	{
+		PasswordProtocolExtension::ServerAfterClientInfo {
+			chosen_user,
+			valid: true,
+			..
+		} => Some(chosen_user.clone()),
+		_ => None,
+	}
+}
+
+pub async fn handle_wisp(
+	stream: WispTransport,
+	is_v2: bool,
+	client: Arc<ClientEntry>,
+) -> anyhow::Result<()> {
+	let (extensions, required) = CONFIG.wisp.to_opts().await?;
+	#[cfg(feature = "twisp")]
+	let twisp_map = twisp::new_map();
+	#[cfg(feature = "twisp")]
+	let extensions = extensions.map(|x| x.with_extension(twisp::new_ext(twisp_map.clone())));
+
+	let (mux, fut) = Box::pin(ServerMux::new(
 		stream,
-		resolved_stream,
-		uuid,
-		#[cfg(feature = "twisp")]
-		twisp_map,
-		#[cfg(feature = "speed-limit")]
-		read_limit,
-		#[cfg(feature = "speed-limit")]
-		write_limit,
-	);
-
-	select! {
-		x = forward_fut => x,
-		x = event.listen() => x,
-	};
-
-	debug!("stream uuid {:?} disconnected for client id {:?}", uuid, id);
-
-	if let Some(client) = CLIENTS.lock().await.get(&id) {
-		client.0.lock().await.remove(&uuid);
-	}
-}
-
-pub async fn handle_wisp(stream: WispResult, is_v2: bool, id: String) -> anyhow::Result<()> {
-	let (read, write) = stream;
-	cfg_if! {
-		if #[cfg(feature = "twisp")] {
-			let twisp_map = twisp::new_map();
-			let (extensions, required, buffer_size) = CONFIG.wisp.to_opts().await?;
-
-			let extensions = extensions.map(|x| x.with_extension(twisp::new_ext(twisp_map.clone())));
-		} else {
-			let (extensions, required, buffer_size) = CONFIG.wisp.to_opts().await?;
-		}
-	}
-
-	#[cfg(feature = "speed-limit")]
-	let read_limiter = async_speed_limit::Limiter::builder(CONFIG.wisp.read_limit)
-		.refill(Duration::from_secs(1))
-		.clock(async_speed_limit::clock::StandardClock)
-		.build();
-	#[cfg(feature = "speed-limit")]
-	let write_limiter = async_speed_limit::Limiter::builder(CONFIG.wisp.write_limit)
-		.refill(Duration::from_secs(1))
-		.clock(async_speed_limit::clock::StandardClock)
-		.build();
-
-	let (mux, fut) = if let Some(timeout) = CONFIG.wisp.handshake_timeout {
-		Box::pin(ServerMux::with_timeout(
-			read,
-			write,
-			TokioTimer,
-			Duration::from_secs(timeout),
-			buffer_size,
-			if is_v2 { extensions } else { None },
-			required,
-		))
-		.await
-	} else {
-		Box::pin(ServerMux::new(
-			read,
-			write,
-			buffer_size,
-			if is_v2 { extensions } else { None },
-			required,
-		))
-		.await
-	}
+		if is_v2 { extensions } else { None },
+		required,
+		CONFIG.wisp.mux_options(MuxOptions::server()),
+	))
+	.await
 	.context("failed to create server multiplexor")?;
-	let mux = Arc::new(mux);
+
+	client.attach_user(password_user(&mux));
+	let id = client.id;
 
 	debug!(
-		"new wisp client id {:?} connected with extensions {:?}, downgraded {:?}",
-		id,
+		"new wisp client {id} (user {:?}) connected with extensions {:?}, downgraded {:?}",
+		client.user().map(|x| x.id.to_string()),
 		mux.get_extension_ids(),
 		mux.was_downgraded()
 	);
 
-	let mut set: JoinSet<()> = JoinSet::new();
-	let event: Arc<Event> = Event::new().into();
-
-	let mux_id = id.clone();
-	set.spawn(fut.map(move |x| debug!("wisp client id {:?} multiplexor result {:?}", mux_id, x)));
-
-	let ping_mux = mux.clone();
-	let ping_event = event.clone();
-	let ping_id = id.clone();
-	set.spawn(async move {
-		let mut interval = interval(Duration::from_secs(30));
-		let send_ping = || async {
-			let mut locked = ping_mux.lock_ws().await?;
-			if let Either::Left(ws) = &mut *locked {
-				<WispWsStreamWrite as SinkExt<tokio_websockets::Message>>::send(
-					ws,
-					tokio_websockets::Message::ping(&[] as &[u8]),
-				)
-				.await?;
-			}
-			anyhow::Ok(())
-		};
-
-		while (send_ping)().await.is_ok() {
-			trace!("sent ping to wisp client id {:?}", ping_id);
-			select! {
-				_ = interval.tick() => (),
-				() = ping_event.listen() => break,
-			};
-		}
+	let ctx = Arc::new(WispCtx {
+		client,
+		shutdown: Event::new(),
+		#[cfg(feature = "twisp")]
+		twisp: twisp_map,
 	});
 
-	while let Some((connect, stream)) = mux.wait_for_stream().await {
-		set.spawn(handle_stream(
-			connect,
-			stream,
-			id.clone(),
-			event.clone(),
-			#[cfg(feature = "twisp")]
-			twisp_map.clone(),
-			#[cfg(feature = "speed-limit")]
-			read_limiter.clone(),
-			#[cfg(feature = "speed-limit")]
-			write_limiter.clone(),
-		));
-	}
+	// the multiplexor and every stream run in this task: see `TaskSet`
+	let mut set = TaskSet::new();
+	set.spawn(fut.map(move |x| debug!("wisp client {id} multiplexor result {x:?}")));
 
-	debug!("shutting down wisp client id {:?}", id);
+	let spawner = set.spawner();
+	set.spawn(async move {
+		while let Some((connect, stream)) = mux.wait_for_stream().await {
+			spawner.spawn(serve_mux_stream(ctx.clone(), connect, stream));
+		}
 
-	let _ = mux.close().await;
-	event.notify(usize::MAX);
+		debug!("shutting down wisp client {id}");
 
-	trace!("waiting for tasks to close for wisp client id {:?}", id);
+		let _ = mux.close().await;
+		ctx.shutdown.notify(usize::MAX);
 
-	while set.join_next().await.is_some() {}
+		trace!("waiting for streams to close for wisp client {id}");
+	});
 
-	debug!("wisp client id {:?} disconnected", id);
+	set.run().await;
+
+	debug!("wisp client {id} disconnected");
 
 	Ok(())
 }

@@ -15,12 +15,12 @@ use wisp_mux::{
 		ProtocolExtensionBuilder,
 	},
 	packet::CloseReason,
-	stream::{MuxStreamAsyncRead, MuxStreamAsyncWrite},
-	ws::{TransportRead, TransportWrite},
+	stream::MuxStream,
+	ws::Transport,
 	WispError,
 };
 
-use crate::route::WispStreamWrite;
+use crate::{limit::Metered, registry::StreamHandle};
 
 pub type TwispMap = Arc<Mutex<HashMap<u32, RawFd>>>;
 
@@ -54,8 +54,7 @@ impl ProtocolExtension for TWispServerProtocolExtension {
 
 	async fn handle_handshake(
 		&mut self,
-		_: &mut dyn TransportRead,
-		_: &mut dyn TransportWrite,
+		_: &mut dyn Transport,
 	) -> Result<Option<(CloseReason, WispError)>, WispError> {
 		Ok(None)
 	}
@@ -63,15 +62,14 @@ impl ProtocolExtension for TWispServerProtocolExtension {
 	async fn handle_packet(
 		&mut self,
 		packet_type: u8,
+		stream_id: u32,
 		mut packet: Bytes,
-		_: &mut dyn TransportRead,
-		_: &mut dyn TransportWrite,
+		_transport: &mut dyn Transport,
 	) -> Result<(), WispError> {
 		if packet_type == 0xF0 {
-			if packet.remaining() < 4 + 2 + 2 {
+			if packet.remaining() < 2 + 2 {
 				return Err(WispError::PacketTooSmall);
 			}
-			let stream_id = packet.get_u32_le();
 			let row = packet.get_u16_le();
 			let col = packet.get_u16_le();
 
@@ -128,29 +126,40 @@ pub fn new_ext(map: TwispMap) -> AnyProtocolExtensionBuilder {
 	TWispServerProtocolExtensionBuilder(map).into()
 }
 
-pub async fn handle_twisp(
-	id: u32,
-	streamrx: &mut MuxStreamAsyncRead<WispStreamWrite>,
-	streamtx: &mut MuxStreamAsyncWrite<WispStreamWrite>,
-	map: TwispMap,
-	mut pty: Pty,
+/// Runs a twisp process for a mux stream until either side ends, then closes the stream.
+pub async fn serve(
+	stream: MuxStream,
 	mut cmd: Child,
-) -> anyhow::Result<()> {
+	mut pty: Pty,
+	map: &TwispMap,
+	handle: &StreamHandle,
+) {
+	let id = stream.get_stream_id();
+	let mut closer = stream.get_close_handle();
+	let (up, down) = handle.lanes();
+
 	map.lock().await.insert(id, pty.as_raw_fd());
 	let ret = async {
-		let (mut ptyrx, mut ptytx) = pty.split();
-		let mut streamrx = streamrx.compat();
-		let mut streamtx = streamtx.compat_write();
+		let (rx, tx) = stream.into_async_rw().into_split();
+		let mut rx = rx.compat();
+		let mut tx = Metered::new(tx.compat_write(), down);
+		let (mut pty_rx, pty_tx) = pty.split();
+		let mut pty_tx = Metered::new(pty_tx, up);
 
 		select! {
-			x = copy(&mut ptyrx, &mut streamtx) => x.map(|_| {}),
-			x = copy(&mut streamrx, &mut ptytx) => x.map(|_| {}),
-			x = cmd.wait() => x.map(|_| {}),
-		}?;
-		Ok(())
+			x = copy(&mut pty_rx, &mut tx) => x.map(|_| ()),
+			x = copy(&mut rx, &mut pty_tx) => x.map(|_| ()),
+			x = cmd.wait() => x.map(|_| ()),
+		}
 	}
 	.await;
 	map.lock().await.remove(&id);
 	let _ = cmd.kill().await;
-	ret
+
+	let reason = if ret.is_ok() {
+		CloseReason::Voluntary
+	} else {
+		CloseReason::Unexpected
+	};
+	let _ = closer.close(reason).await;
 }

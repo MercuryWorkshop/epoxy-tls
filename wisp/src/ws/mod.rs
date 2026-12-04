@@ -5,10 +5,11 @@ use futures::{Sink, Stream, StreamExt};
 
 use crate::WispError;
 
-mod split;
-pub use split::*;
 mod unfold;
 pub use unfold::*;
+
+#[cfg(any(feature = "tokio-websockets", feature = "tokio-tungstenite"))]
+mod keepalive;
 
 #[cfg(feature = "tokio-websockets")]
 mod tokio_websockets;
@@ -59,25 +60,29 @@ impl Deref for PayloadRef<'_> {
 pub type Payload = Bytes;
 pub type PayloadMut = BytesMut;
 
-pub trait TransportRead:
-	Stream<Item = Result<Payload, WispError>> + Send + Unpin + 'static
+/// A message-oriented transport the multiplexor can run over. Implemented for every type with
+/// the right `Stream` and `Sink` impls.
+pub trait Transport:
+	Stream<Item = Result<Payload, WispError>>
+	+ Sink<Payload, Error = WispError>
+	+ Send
+	+ Unpin
+	+ 'static
 {
 }
-impl<S: Stream<Item = Result<Payload, WispError>> + Send + Unpin + 'static> TransportRead for S {}
 
-pub(crate) trait TransportReadExt: TransportRead {
+impl<T> Transport for T where
+	T: Stream<Item = Result<Payload, WispError>>
+		+ Sink<Payload, Error = WispError>
+		+ Send
+		+ Unpin
+		+ 'static
+{
+}
+
+pub(crate) trait TransportExt: Transport {
 	async fn next_erroring(&mut self) -> Result<Payload, WispError> {
 		self.next().await.ok_or(WispError::WsImplSocketClosed)?
 	}
 }
-impl<S: TransportRead> TransportReadExt for S {}
-
-pub trait TransportWrite: Sink<Payload, Error = WispError> + Send + Unpin + 'static {}
-impl<S: Sink<Payload, Error = WispError> + Send + Unpin + 'static> TransportWrite for S {}
-
-pub trait TransportExt: TransportRead + TransportWrite + Sized {
-	fn split_fast(self) -> (WebSocketSplitRead<Self>, WebSocketSplitWrite<Self>) {
-		split::split(self)
-	}
-}
-impl<S: TransportRead + TransportWrite + Sized> TransportExt for S {}
+impl<S: Transport> TransportExt for S {}

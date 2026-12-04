@@ -34,8 +34,8 @@ use wisp_mux::{
 		AnyProtocolExtensionBuilder, ProtocolExtensionListExt,
 	},
 	packet::StreamType,
-	ws::{TokioWebsocketsTransport, TransportExt, TransportWrite},
-	ClientMux, WispError, WispV2Handshake,
+	ws::TokioWebsocketsTransport,
+	ClientMux, MuxOptions, WispError, WispV2Handshake,
 };
 
 #[global_allocator]
@@ -98,7 +98,7 @@ async fn create_mux(
 	opts: &Cli,
 ) -> Result<
 	(
-		ClientMux<impl TransportWrite>,
+		ClientMux,
 		impl Future<Output = Result<(), WispError>> + Send,
 	),
 	Box<dyn Error + Send + Sync>,
@@ -115,13 +115,15 @@ async fn create_mux(
 		opts.wisp, opts.packet_size, opts.tcp, opts.streams,
 	);
 
-	let (rx, tx) = TokioWebsocketsTransport(
-		tokio_websockets::ClientBuilder::from_uri(opts.wisp.clone())
-			.connect()
-			.await?
-			.0,
-	)
-	.split_fast();
+	let mut builder = tokio_websockets::ClientBuilder::from_uri(opts.wisp.clone());
+	if opts.wisp_v2 {
+		// servers only offer wisp v2 to clients that request a subprotocol
+		builder = builder.add_header(
+			hyper::header::SEC_WEBSOCKET_PROTOCOL,
+			hyper::header::HeaderValue::from_static("wisp-v2"),
+		)?;
+	}
+	let transport = TokioWebsocketsTransport::new(builder.connect().await?.0);
 
 	let mut extensions: Vec<AnyProtocolExtensionBuilder> = Vec::new();
 	let mut extension_ids: Vec<u8> = Vec::new();
@@ -149,14 +151,14 @@ async fn create_mux(
 
 	let (mux, fut) = if opts.wisp_v2 {
 		ClientMux::new(
-			rx,
-			tx,
+			transport,
 			Some(WispV2Handshake::new(extensions)),
 			extension_ids,
+			MuxOptions::client(),
 		)
 		.await?
 	} else {
-		ClientMux::new(rx, tx, None, extension_ids).await?
+		ClientMux::new(transport, None, extension_ids, MuxOptions::client()).await?
 	};
 
 	Ok((mux, fut))
@@ -170,7 +172,7 @@ async fn real_main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
 	let addr_dest = opts.tcp.ip().to_string();
 	let addr_dest_port = opts.tcp.port();
-	let (mux, fut) = create_mux(&opts).await?;
+	let (mux, fut) = Box::pin(create_mux(&opts)).await?;
 
 	let motd_extension = mux
 		.get_extensions()

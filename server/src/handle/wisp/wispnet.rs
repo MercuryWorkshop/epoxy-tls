@@ -1,44 +1,42 @@
 use std::{
 	collections::HashMap,
-	sync::atomic::{AtomicU32, Ordering},
-	time::Duration,
+	sync::{
+		atomic::{AtomicU32, Ordering},
+		Arc, LazyLock,
+	},
 };
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
-use lazy_static::lazy_static;
+use futures_util::SinkExt;
 use log::debug;
-use tokio::{select, sync::Mutex};
-use uuid::Uuid;
+use tokio::sync::Mutex;
 use wisp_mux::{
 	extensions::{
 		AnyProtocolExtension, ProtocolExtension, ProtocolExtensionBuilder, ProtocolExtensionListExt,
 	},
 	packet::{CloseReason, ConnectPacket},
-	stream::{MuxStream, MuxStreamRead, MuxStreamWrite},
-	timer::TokioTimer,
-	ws::{TransportRead, TransportWrite},
-	ClientMux, Role, WispError, WispV2Handshake,
+	ws::Transport,
+	ClientMux, MuxOptions, Role, WispError, WispV2Handshake,
 };
 
 use crate::{
-	route::{WispResult, WispStreamWrite},
-	stream::ClientStream,
-	CLIENTS, CONFIG,
+	registry::ClientEntry,
+	transport::WispTransport,
+	upstream::{ConnectError, Upstream, UpstreamKind},
+	CONFIG,
 };
 
 struct WispnetClient {
-	mux: ClientMux<WispStreamWrite>,
-	id: String,
+	mux: ClientMux,
+	client: Arc<ClientEntry>,
 	private: bool,
 }
 
-lazy_static! {
-	static ref WISPNET_SERVERS: Mutex<HashMap<u32, WispnetClient>> = Mutex::new(HashMap::new());
-	static ref WISPNET_IDS: AtomicU32 = AtomicU32::new(0);
-}
+static WISPNET_SERVERS: LazyLock<Mutex<HashMap<u32, WispnetClient>>> =
+	LazyLock::new(|| Mutex::new(HashMap::new()));
+static WISPNET_IDS: AtomicU32 = AtomicU32::new(0);
 
 // payload:
 // client (acting like wisp server) sends a bool saying if it wants to be private or not
@@ -100,8 +98,7 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 
 	async fn handle_handshake(
 		&mut self,
-		_: &mut dyn TransportRead,
-		_: &mut dyn TransportWrite,
+		_: &mut dyn Transport,
 	) -> Result<Option<(CloseReason, WispError)>, WispError> {
 		Ok(None)
 	}
@@ -109,19 +106,11 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 	async fn handle_packet(
 		&mut self,
 		packet_type: u8,
-		mut packet: Bytes,
-		_: &mut dyn TransportRead,
-		write: &mut dyn TransportWrite,
+		_stream_id: u32,
+		_packet: Bytes,
+		transport: &mut dyn Transport,
 	) -> Result<(), WispError> {
 		if packet_type == Self::ID {
-			if packet.remaining() < 4 {
-				return Err(WispError::PacketTooSmall);
-			}
-			let id = packet.get_u32_le();
-			if id != 0 {
-				return Err(WispError::InvalidStreamId(id));
-			}
-
 			let mut out = BytesMut::new();
 			out.put_u8(Self::ID);
 			out.put_u32_le(0);
@@ -134,7 +123,7 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 			}
 			drop(locked);
 
-			write.send(out.into()).await?;
+			transport.send(out.into()).await?;
 		}
 		Ok(())
 	}
@@ -144,96 +133,39 @@ impl ProtocolExtension for WispnetServerProtocolExtension {
 	}
 }
 
-pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<ClientStream> {
-	if let Some(server) = WISPNET_SERVERS.lock().await.get(&server) {
-		let stream = server
-			.mux
-			.new_stream(packet.stream_type, packet.host, packet.port)
-			.await
-			.context("failed to connect to wispnet server")?;
-		Ok(ClientStream::Wispnet(stream, server.id.clone()))
-	} else {
-		Ok(ClientStream::NoResolvedAddrs)
-	}
+pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<Upstream, ConnectError> {
+	let servers = WISPNET_SERVERS.lock().await;
+	let server = servers.get(&server).ok_or(ConnectError::Unreachable)?;
+	let stream = server
+		.mux
+		.new_stream(packet.stream_type, packet.host.clone(), packet.port)
+		.await
+		.context("failed to connect to wispnet server")?;
+	Ok(Upstream {
+		resolved: packet,
+		kind: UpstreamKind::Wispnet {
+			stream,
+			server: server.client.clone(),
+		},
+	})
 }
 
-async fn copy_wisp(
-	mut rx: MuxStreamRead<WispStreamWrite>,
-	mut tx: MuxStreamWrite<WispStreamWrite>,
-	#[cfg(feature = "speed-limit")] limiter: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-) -> Result<()> {
-	while let Some(data) = rx.next().await {
-		let data = data?;
+pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> Result<()> {
+	client.attach_user(None);
 
-		#[cfg(feature = "speed-limit")]
-		limiter.consume(data.len()).await;
-		tx.send(data).await?;
-	}
-	Ok(())
-}
-
-pub async fn handle_stream(
-	mux: MuxStream<WispStreamWrite>,
-	wisp: MuxStream<WispStreamWrite>,
-	mux_id: String,
-	uuid: Uuid,
-	resolved_stream: ConnectPacket,
-	#[cfg(feature = "speed-limit")] read_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-	#[cfg(feature = "speed-limit")] write_limit: async_speed_limit::Limiter<
-		async_speed_limit::clock::StandardClock,
-	>,
-) {
-	if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
-		client
-			.0
-			.lock()
-			.await
-			.insert(uuid, (resolved_stream.clone(), resolved_stream));
-	}
-
-	let closer = mux.get_close_handle();
-
-	let (muxread, muxwrite) = mux.into_split();
-	let (wispread, wispwrite) = wisp.into_split();
-	let _ = select! {
-		x = copy_wisp(muxread, wispwrite, #[cfg(feature = "speed-limit")] write_limit) => x,
-		x = copy_wisp(wispread, muxwrite, #[cfg(feature = "speed-limit")] read_limit) => x,
-	};
-
-	let _ = closer
-		.close(closer.get_close_reason().unwrap_or(CloseReason::Unknown))
-		.await;
-
-	if let Some(client) = CLIENTS.lock().await.get(&mux_id) {
-		client.0.lock().await.remove(&uuid);
-	}
-}
-
-pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
-	let (read, write) = stream;
 	let net_id = WISPNET_IDS.fetch_add(1, Ordering::SeqCst);
 
 	let extensions = vec![WispnetServerProtocolExtensionBuilder(net_id).into()];
 	let handshake = Some(WispV2Handshake::new(extensions));
 	let required = vec![WispnetServerProtocolExtension::ID];
 
-	let (mux, fut) = if let Some(timeout) = CONFIG.wisp.handshake_timeout {
-		Box::pin(ClientMux::with_timeout(
-			read,
-			write,
-			TokioTimer,
-			Duration::from_secs(timeout),
-			handshake,
-			required,
-		))
-		.await
-	} else {
-		Box::pin(ClientMux::new(read, write, handshake, required)).await
-	}
+	let (mux, fut) = Box::pin(ClientMux::new(
+		stream,
+		handshake,
+		required,
+		CONFIG.wisp.mux_options(MuxOptions::client()),
+	))
+	.await
 	.context("failed to create client multiplexor")?;
 
 	let is_private = mux
@@ -246,14 +178,14 @@ pub async fn handle_wispnet(stream: WispResult, id: String) -> Result<()> {
 		net_id,
 		WispnetClient {
 			mux,
-			id: id.clone(),
+			client: client.clone(),
 			private: is_private,
 		},
 	);
 
 	// probably the only time someone would do this
 	let ret = fut.await;
-	debug!("wispnet client id {:?} multiplexor result {:?}", id, ret);
+	debug!("wispnet client {} multiplexor result {ret:?}", client.id);
 
 	WISPNET_SERVERS.lock().await.remove(&net_id);
 
