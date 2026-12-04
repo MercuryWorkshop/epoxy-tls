@@ -23,7 +23,8 @@ use crate::registry::StreamEntry;
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// A rate limit shared by any number of streams. Lock-free (GCRA): `next_free` is when the
-/// bucket would be empty, and callers wait for whatever runs more than `burst` past now.
+/// bucket would be empty. Transfers are charged once done, and nothing may start while that runs
+/// more than `burst` past now, so the debt of one transfer is paid by whichever comes next.
 pub struct Limiter {
 	start: Instant,
 	bytes_per_sec: u64,
@@ -42,19 +43,33 @@ impl Limiter {
 		}
 	}
 
-	/// Accounts for `n` bytes already transferred; returns how long to wait before the next
-	/// transfer.
-	pub fn charge(&self, n: usize) -> Option<Duration> {
-		let now = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+	fn now(&self) -> u64 {
+		u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+	}
+
+	/// Accounts for `n` bytes already transferred.
+	pub fn charge(&self, n: usize) {
+		let now = self.now();
 		let cost =
 			u64::try_from(n as u128 * u128::from(NANOS_PER_SEC) / u128::from(self.bytes_per_sec))
 				.unwrap_or(u64::MAX);
 
-		let advance = |next_free: u64| next_free.max(now).saturating_add(cost);
-		let prev = self.next_free.update(Relaxed, Relaxed, advance);
+		self.next_free
+			.update(Relaxed, Relaxed, |x| x.max(now).saturating_add(cost));
+	}
 
-		let wait = advance(prev).saturating_sub(now.saturating_add(self.burst_ns));
+	/// How long to wait before the next transfer may start, if at all.
+	pub fn delay(&self) -> Option<Duration> {
+		let wait = self
+			.next_free
+			.load(Relaxed)
+			.saturating_sub(self.now().saturating_add(self.burst_ns));
 		(wait > 0).then(|| Duration::from_nanos(wait))
+	}
+
+	/// Whether the full burst is available again, so a new limiter would behave the same.
+	pub fn is_idle(&self) -> bool {
+		self.next_free.load(Relaxed) <= self.now()
 	}
 }
 
@@ -90,29 +105,37 @@ impl Lane {
 		}
 	}
 
-	/// Counts `n` transferred bytes; returns how long to wait before transferring more.
-	pub fn add(&self, n: usize) -> Option<Duration> {
+	/// Counts `n` transferred bytes and charges them to the limit, if any.
+	pub fn add(&self, n: usize) {
 		self.counter().fetch_add(n as u64, Relaxed);
-		self.limiter.as_ref()?.charge(n)
+		if let Some(limiter) = &self.limiter {
+			limiter.charge(n);
+		}
 	}
 
-	/// Counts `n` transferred bytes and waits out the limit, if any.
-	pub async fn record(&self, n: usize) {
-		if let Some(wait) = self.add(n) {
+	/// How long to wait before transferring, if at all.
+	pub fn delay(&self) -> Option<Duration> {
+		self.limiter.as_ref()?.delay()
+	}
+
+	/// Waits until the limit, if any, lets a transfer start. Call before each transfer, then
+	/// [`add`](Self::add) what it moved.
+	pub async fn ready(&self) {
+		// others sharing the limiter may charge more while this sleeps
+		while let Some(wait) = self.delay() {
 			tokio::time::sleep(wait).await;
 		}
 	}
 }
 
 pin_project! {
-	/// A writer that counts and limits what passes through it. The write that exceeds the limit
-	/// goes through; the next one waits.
+	/// A writer that counts and limits what passes through it. Each write waits until the limit
+	/// lets it start, then is charged for what it wrote.
 	pub struct Metered<W> {
 		#[pin]
 		inner: W,
 		lane: Lane,
 		sleep: Option<Pin<Box<Sleep>>>,
-		armed: bool,
 	}
 }
 
@@ -122,7 +145,6 @@ impl<W: AsyncWrite> Metered<W> {
 			inner,
 			lane,
 			sleep: None,
-			armed: false,
 		}
 	}
 
@@ -133,24 +155,21 @@ impl<W: AsyncWrite> Metered<W> {
 	) -> Poll<io::Result<usize>> {
 		let this = self.project();
 
-		if *this.armed {
-			if let Some(sleep) = this.sleep.as_mut() {
-				ready!(sleep.as_mut().poll(cx));
-			}
-			*this.armed = false;
+		// others sharing the limiter may charge more while this sleeps
+		while let Some(wait) = this.lane.delay() {
+			let deadline = Instant::now() + wait;
+			let sleep = match this.sleep {
+				Some(sleep) => {
+					sleep.as_mut().reset(deadline);
+					sleep
+				}
+				None => this.sleep.insert(Box::pin(sleep_until(deadline))),
+			};
+			ready!(sleep.as_mut().poll(cx));
 		}
 
 		let n = ready!(write(this.inner, cx))?;
-
-		if let Some(wait) = this.lane.add(n) {
-			let deadline = Instant::now() + wait;
-			match this.sleep {
-				Some(sleep) => sleep.as_mut().reset(deadline),
-				None => *this.sleep = Some(Box::pin(sleep_until(deadline))),
-			}
-			*this.armed = true;
-		}
-
+		this.lane.add(n);
 		Poll::Ready(Ok(n))
 	}
 }
@@ -224,25 +243,42 @@ mod tests {
 	async fn unlimited_lane_only_counts() {
 		let stream = entry();
 		let lane = Lane::new(stream.clone(), Dir::Down, None);
-		assert_eq!(lane.add(1 << 30), None);
+		lane.add(1 << 30);
+		assert_eq!(lane.delay(), None);
 		assert_eq!(stream.traffic.get(), (0, 1 << 30));
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn burst_then_rate() {
 		let limiter = Limiter::new(RATE);
-		assert_eq!(limiter.charge(usize::try_from(RATE).unwrap()), None);
+		limiter.charge(usize::try_from(RATE).unwrap());
+		assert_eq!(limiter.delay(), None);
 		// one byte at 100 kB/s costs 10us
-		assert_eq!(limiter.charge(1), Some(Duration::from_micros(10)));
+		limiter.charge(1);
+		assert_eq!(limiter.delay(), Some(Duration::from_micros(10)));
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn idle_does_not_accrue_beyond_burst() {
 		let limiter = Limiter::new(RATE);
-		assert_eq!(limiter.charge(usize::try_from(RATE).unwrap()), None);
+		limiter.charge(usize::try_from(RATE).unwrap());
 		tokio::time::advance(Duration::from_secs(5)).await;
-		assert_eq!(limiter.charge(usize::try_from(RATE).unwrap()), None);
-		assert_eq!(limiter.charge(1), Some(Duration::from_micros(10)));
+		limiter.charge(usize::try_from(RATE).unwrap());
+		assert_eq!(limiter.delay(), None);
+		limiter.charge(1);
+		assert_eq!(limiter.delay(), Some(Duration::from_micros(10)));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn idle_once_debt_is_paid() {
+		let limiter = Limiter::new(RATE);
+		assert!(limiter.is_idle());
+		limiter.charge(usize::try_from(RATE * 3).unwrap());
+		assert!(!limiter.is_idle());
+		tokio::time::advance(Duration::from_millis(2900)).await;
+		assert!(!limiter.is_idle());
+		tokio::time::advance(Duration::from_millis(100)).await;
+		assert!(limiter.is_idle());
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -281,5 +317,47 @@ mod tests {
 		tokio::join!(run(limiter.clone()), run(limiter.clone()));
 		// 1 MB total through one 100 kB/s limit
 		assert_near(start.elapsed(), 9000);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn new_writer_waits_out_debt() {
+		let limiter = Arc::new(Limiter::new(RATE));
+		// another stream of the same user went 2 seconds' worth past the burst
+		limiter.charge(usize::try_from(RATE * 3).unwrap());
+
+		let mut writer = Metered::new(
+			tokio::io::sink(),
+			Lane::new(entry(), Dir::Up, Some(limiter)),
+		);
+		let start = Instant::now();
+		writer.write_all(&[0u8; 1]).await.unwrap();
+		assert_near(start.elapsed(), 2000);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn single_write_streams_are_limited() {
+		let limiter = Arc::new(Limiter::new(RATE));
+		let start = Instant::now();
+		// 10 seconds' worth, each stream writing once and closing; the first second is burst
+		for _ in 0..100 {
+			let mut writer = Metered::new(
+				tokio::io::sink(),
+				Lane::new(entry(), Dir::Up, Some(limiter.clone())),
+			);
+			writer.write_all(&[0u8; 10_000]).await.unwrap();
+		}
+		assert_near(start.elapsed(), 8900);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn lane_ready_waits_out_debt() {
+		let limiter = Arc::new(Limiter::new(RATE));
+		let lane = Lane::new(entry(), Dir::Down, Some(limiter));
+		let start = Instant::now();
+		for _ in 0..100 {
+			lane.ready().await;
+			lane.add(10_000);
+		}
+		assert_near(start.elapsed(), 8900);
 	}
 }

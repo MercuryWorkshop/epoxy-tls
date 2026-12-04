@@ -102,6 +102,19 @@ pub enum StatsEndpoint {
 	SeparateServer(BindAddr),
 }
 
+/// The header the proxy in front of the server puts the client address in.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RealIpHeader {
+	/// `X-Forwarded-For`, taking the entry `real_ip_trusted_hops` from the right. Entries a
+	/// client sends itself end up further left, so this holds whatever the client sends.
+	#[default]
+	XForwardedFor,
+	/// `X-Real-IP`, as a whole. Only safe if the proxy always sets it, replacing any the client
+	/// sent: otherwise the client picks the address it is limited and counted under.
+	XRealIp,
+}
+
 /// What to do with a new connection when the quota check fails.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -169,11 +182,14 @@ pub struct ServerConfig {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stats_push: Option<StatsPushConfig>,
 
-	/// Whether or not to search for the x-real-ip or x-forwarded-for headers.
+	/// Whether to take the client address from `real_ip_header`, set by a proxy in front of the
+	/// server. Clients are limited and counted by this address.
 	pub use_real_ip_headers: bool,
+	/// Which header to take the client address from. The other one is ignored.
+	pub real_ip_header: RealIpHeader,
 	/// Number of trusted proxies that append to X-Forwarded-For between the client and this
 	/// server, not counting the one that connects to us. The client address is taken this many
-	/// entries from the right (0 = the last entry). X-Real-IP takes precedence when present.
+	/// entries from the right (0 = the last entry). Unused with `x-real-ip`.
 	pub real_ip_trusted_hops: usize,
 	/// IPv6 clients are grouped into one user (for limits and stats) per prefix of this many
 	/// bits, since a single client usually controls a whole /64. At most 128.
@@ -506,6 +522,7 @@ impl Default for ServerConfig {
 			stats_push: None,
 
 			use_real_ip_headers: false,
+			real_ip_header: RealIpHeader::default(),
 			real_ip_trusted_hops: 0,
 			ipv6_user_prefix: 64,
 			non_ws_response: ":3".to_string(),

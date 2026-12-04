@@ -132,6 +132,14 @@ impl Limits {
 			down: limiter(CONFIG.wisp.read_limit),
 		}
 	}
+
+	/// Whether new limits would behave the same as these.
+	fn is_idle(&self) -> bool {
+		[&self.up, &self.down]
+			.into_iter()
+			.flatten()
+			.all(|x| x.is_idle())
+	}
 }
 
 pub struct UserEntry {
@@ -141,26 +149,56 @@ pub struct UserEntry {
 
 struct Slot {
 	user: Arc<UserEntry>,
+	/// Zero for a user that is kept only until its limits recover.
 	clients: usize,
 }
 
-static USERS: LazyLock<Mutex<HashMap<UserId, Slot>>> = LazyLock::new(Mutex::default);
+impl Slot {
+	/// Whether the slot can go without anyone noticing.
+	fn is_spent(&self) -> bool {
+		self.clients == 0 && self.user.limits.is_idle()
+	}
+}
 
-fn users() -> MutexGuard<'static, HashMap<UserId, Slot>> {
+/// Fewest slots at which spent ones are swept out.
+const MIN_SWEEP: usize = 1024;
+
+struct Users {
+	slots: HashMap<UserId, Slot>,
+	/// Number of slots at which spent ones are next swept out.
+	sweep_at: usize,
+}
+
+static USERS: LazyLock<Mutex<Users>> = LazyLock::new(|| {
+	Mutex::new(Users {
+		slots: HashMap::new(),
+		sweep_at: MIN_SWEEP,
+	})
+});
+
+fn users() -> MutexGuard<'static, Users> {
 	USERS.lock().expect("users lock was poisoned")
 }
 
 /// Whether any client currently belongs to `id`.
 pub fn is_live(id: &UserId) -> bool {
-	users().contains_key(id)
+	users().slots.get(id).is_some_and(|x| x.clients > 0)
 }
 
-/// A client's membership in a user. The user is forgotten once its last client is gone.
+/// A client's membership in a user. Once its last client is gone, the user is kept until its
+/// limits have recovered, so reconnecting does not reset them, and then forgotten.
 pub struct UserHandle(Arc<UserEntry>);
 
 pub fn acquire(id: UserId) -> UserHandle {
 	let mut users = users();
-	let slot = users.entry(id.clone()).or_insert_with(|| Slot {
+	if users.slots.len() >= users.sweep_at {
+		// departed users wait here instead of on a timer each; sweeping only once the map has
+		// doubled keeps this cheap however many there are
+		users.slots.retain(|_, x| !x.is_spent());
+		users.sweep_at = (users.slots.len() * 2).max(MIN_SWEEP);
+	}
+
+	let slot = users.slots.entry(id.clone()).or_insert_with(|| Slot {
 		user: Arc::new(UserEntry {
 			id,
 			limits: Limits::from_config(),
@@ -182,10 +220,12 @@ impl Deref for UserHandle {
 impl Drop for UserHandle {
 	fn drop(&mut self) {
 		let mut users = users();
-		if let Some(slot) = users.get_mut(&self.0.id) {
+		if let Some(slot) = users.slots.get_mut(&self.0.id) {
 			slot.clients -= 1;
-			if slot.clients == 0 {
-				users.remove(&self.0.id);
+			// a client id is never seen again, so its limits are of no more use
+			let unreachable = slot.clients == 0 && matches!(self.0.id, UserId::Client(_));
+			if slot.is_spent() || unreachable {
+				users.slots.remove(&self.0.id);
 			}
 		}
 	}
@@ -293,6 +333,10 @@ mod tests {
 		}
 	}
 
+	fn has_slot(id: &UserId) -> bool {
+		users().slots.contains_key(id)
+	}
+
 	#[test]
 	fn registry_refcount() {
 		let id = UserId::Client(Uuid::new_v4());
@@ -300,8 +344,56 @@ mod tests {
 		let b = acquire(id.clone());
 		assert!(Arc::ptr_eq(&a.0, &b.0));
 		drop(a);
-		assert!(users().contains_key(&id));
+		assert!(is_live(&id));
 		drop(b);
-		assert!(!users().contains_key(&id));
+		assert!(!is_live(&id));
+		assert!(!has_slot(&id));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn limits_outlive_last_client_until_idle() {
+		let id = UserId::Password(Uuid::new_v4().to_string());
+		let limiter = Arc::new(Limiter::new(100));
+		let entry = Arc::new(UserEntry {
+			id: id.clone(),
+			limits: Limits {
+				up: Some(limiter.clone()),
+				down: None,
+			},
+		});
+		users().slots.insert(
+			id.clone(),
+			Slot {
+				user: entry,
+				clients: 1,
+			},
+		);
+		let handle = UserHandle(users().slots[&id].user.clone());
+
+		// 3 seconds' worth of debt
+		limiter.charge(300);
+		drop(handle);
+		assert!(!is_live(&id));
+		assert!(has_slot(&id), "dropped while still in debt");
+
+		// reconnecting gets the same limiter back, debt and all
+		let again = acquire(id.clone());
+		assert!(Arc::ptr_eq(again.limits.up.as_ref().unwrap(), &limiter));
+		assert!(is_live(&id));
+		drop(again);
+
+		tokio::time::advance(std::time::Duration::from_secs(3)).await;
+		assert!(limiter.is_idle());
+		let mut users = users();
+		users.slots.retain(|_, x| !x.is_spent());
+		assert!(!users.slots.contains_key(&id));
+	}
+
+	#[test]
+	fn idle_user_is_dropped_with_last_client() {
+		// no limits configured in tests, so nothing to keep
+		let id = UserId::Password(Uuid::new_v4().to_string());
+		drop(acquire(id.clone()));
+		assert!(!has_slot(&id));
 	}
 }

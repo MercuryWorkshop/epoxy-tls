@@ -293,6 +293,8 @@ async fn download(
 	let mut want = min_read;
 	let mut buf = BytesMut::new();
 	loop {
+		// nothing is taken from the upstream while the user is over their limit
+		lane.ready().await;
 		poll_fn(|cx| client.poll_ready_unpin(cx)).await?;
 
 		// the room left in the last allocation, that allocation again once everything cut from
@@ -302,7 +304,7 @@ async fn download(
 			Ok(0) => return Ok(()),
 			Ok(n) => {
 				client.start_send_unpin(buf.split().freeze())?;
-				lane.record(n).await;
+				lane.add(n);
 				if n == want {
 					want = (want * 2).min(max_read);
 				}
@@ -350,11 +352,14 @@ async fn client_to_udp(
 	udp: &UdpUpstream,
 	lane: &Lane,
 ) -> anyhow::Result<()> {
-	while let Some(data) = rx.next().await.transpose()? {
+	loop {
+		lane.ready().await;
+		let Some(data) = rx.next().await.transpose()? else {
+			return Ok(());
+		};
 		udp.send(&data).await?;
-		lane.record(data.len()).await;
+		lane.add(data.len());
 	}
-	Ok(())
 }
 
 // see UdpUpstream: its recv future is large but this whole loop is boxed once per stream
@@ -366,9 +371,10 @@ async fn udp_to_client(
 ) -> anyhow::Result<()> {
 	let mut buf = vec![0u8; 65507];
 	loop {
+		lane.ready().await;
 		let n = udp.recv(&mut buf).await?;
 		tx.send(Bytes::copy_from_slice(&buf[..n])).await?;
-		lane.record(n).await;
+		lane.add(n);
 	}
 }
 
@@ -407,12 +413,15 @@ async fn pump(
 	mut to: impl Sink<Bytes, Error = anyhow::Error> + Unpin,
 	lane: &Lane,
 ) -> anyhow::Result<()> {
-	while let Some(data) = from.next().await.transpose()? {
+	loop {
+		lane.ready().await;
+		let Some(data) = from.next().await.transpose()? else {
+			return Ok(());
+		};
 		let n = data.len();
 		to.send(data).await?;
-		lane.record(n).await;
+		lane.add(n);
 	}
-	Ok(())
 }
 
 #[cfg(test)]

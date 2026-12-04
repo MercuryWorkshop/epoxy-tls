@@ -17,7 +17,7 @@ use hyper_util::rt::TokioIo;
 use log::{debug, error, trace};
 
 use crate::{
-	config::{SocketTransport, StatsEndpoint},
+	config::{RealIpHeader, SocketTransport, StatsEndpoint},
 	generate_stats,
 	listener::ServerStream,
 	registry::ClientKind,
@@ -181,7 +181,11 @@ fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Response<B
 	};
 
 	let real_ip = if CONFIG.server.use_real_ip_headers {
-		real_ip(req.headers(), CONFIG.server.real_ip_trusted_hops)
+		real_ip(
+			req.headers(),
+			CONFIG.server.real_ip_header,
+			CONFIG.server.real_ip_trusted_hops,
+		)
 	} else {
 		None
 	};
@@ -210,33 +214,33 @@ fn parse_ip(value: &str) -> Option<IpAddr> {
 		.or_else(|| value.parse::<SocketAddr>().ok().map(|x| x.ip()))
 }
 
-/// The client address according to proxy headers: `X-Real-IP` if it parses, else the
-/// `X-Forwarded-For` entry `trusted_hops` positions from the right (0 = the address the proxy
-/// in front of us appended).
-pub fn real_ip(headers: &HeaderMap, trusted_hops: usize) -> Option<IpAddr> {
-	if let Some(ip) = headers
-		.get("x-real-ip")
-		.and_then(|x| x.to_str().ok())
-		.and_then(parse_ip)
-	{
-		return Some(ip);
+/// The client address according to the proxy header `header`. For `X-Forwarded-For`, the entry
+/// `trusted_hops` positions from the right (0 = the address the proxy in front of us appended):
+/// anything further left came from the client.
+pub fn real_ip(headers: &HeaderMap, header: RealIpHeader, trusted_hops: usize) -> Option<IpAddr> {
+	match header {
+		RealIpHeader::XRealIp => headers
+			.get("x-real-ip")
+			.and_then(|x| x.to_str().ok())
+			.and_then(parse_ip),
+		RealIpHeader::XForwardedFor => {
+			// repeated headers form one list
+			let forwarded: Vec<&str> = headers
+				.get_all("x-forwarded-for")
+				.iter()
+				.filter_map(|x| x.to_str().ok())
+				.flat_map(|x| x.split(','))
+				.map(str::trim)
+				.filter(|x| !x.is_empty())
+				.collect();
+
+			forwarded
+				.iter()
+				.rev()
+				.nth(trusted_hops)
+				.and_then(|x| parse_ip(x))
+		}
 	}
-
-	// repeated headers form one list
-	let forwarded: Vec<&str> = headers
-		.get_all("x-forwarded-for")
-		.iter()
-		.filter_map(|x| x.to_str().ok())
-		.flat_map(|x| x.split(','))
-		.map(str::trim)
-		.filter(|x| !x.is_empty())
-		.collect();
-
-	forwarded
-		.iter()
-		.rev()
-		.nth(trusted_hops)
-		.and_then(|x| parse_ip(x))
 }
 
 fn non_ws_resp() -> anyhow::Result<Response<Body>> {
@@ -285,13 +289,16 @@ mod tests {
 		s.parse().unwrap()
 	}
 
+	const XFF: RealIpHeader = RealIpHeader::XForwardedFor;
+	const XRI: RealIpHeader = RealIpHeader::XRealIp;
+
 	#[test]
 	fn real_ip_hops() {
 		let h = headers(&[("x-forwarded-for", "198.51.100.1, 203.0.113.9 ,10.0.0.1")]);
-		assert_eq!(real_ip(&h, 0), Some(ip("10.0.0.1")));
-		assert_eq!(real_ip(&h, 1), Some(ip("203.0.113.9")));
-		assert_eq!(real_ip(&h, 2), Some(ip("198.51.100.1")));
-		assert_eq!(real_ip(&h, 5), None);
+		assert_eq!(real_ip(&h, XFF, 0), Some(ip("10.0.0.1")));
+		assert_eq!(real_ip(&h, XFF, 1), Some(ip("203.0.113.9")));
+		assert_eq!(real_ip(&h, XFF, 2), Some(ip("198.51.100.1")));
+		assert_eq!(real_ip(&h, XFF, 5), None);
 	}
 
 	#[test]
@@ -300,20 +307,31 @@ mod tests {
 			("x-forwarded-for", "198.51.100.1"),
 			("x-forwarded-for", "[2001:db8::1]:443"),
 		]);
-		assert_eq!(real_ip(&h, 0), Some(ip("2001:db8::1")));
-		assert_eq!(real_ip(&h, 1), Some(ip("198.51.100.1")));
+		assert_eq!(real_ip(&h, XFF, 0), Some(ip("2001:db8::1")));
+		assert_eq!(real_ip(&h, XFF, 1), Some(ip("198.51.100.1")));
 	}
 
 	#[test]
-	fn real_ip_prefers_x_real_ip_and_ignores_garbage() {
+	fn real_ip_uses_only_the_configured_header() {
+		// a client-sent X-Real-IP must not override the proxy-appended X-Forwarded-For entry
 		let h = headers(&[
-			("x-real-ip", "203.0.113.7"),
-			("x-forwarded-for", "198.51.100.1"),
+			("x-real-ip", "127.0.0.1"),
+			("x-forwarded-for", "203.0.113.7, 198.51.100.1"),
 		]);
-		assert_eq!(real_ip(&h, 0), Some(ip("203.0.113.7")));
+		assert_eq!(real_ip(&h, XFF, 0), Some(ip("198.51.100.1")));
+		assert_eq!(real_ip(&h, XRI, 0), Some(ip("127.0.0.1")));
 
+		let h = headers(&[("x-real-ip", "203.0.113.7")]);
+		assert_eq!(real_ip(&h, XFF, 0), None);
+		let h = headers(&[("x-forwarded-for", "203.0.113.7")]);
+		assert_eq!(real_ip(&h, XRI, 0), None);
+	}
+
+	#[test]
+	fn real_ip_ignores_garbage() {
 		let h = headers(&[("x-real-ip", "nonsense"), ("x-forwarded-for", "garbage")]);
-		assert_eq!(real_ip(&h, 0), None);
+		assert_eq!(real_ip(&h, XFF, 0), None);
+		assert_eq!(real_ip(&h, XRI, 0), None);
 	}
 
 	async fn pair() -> (ServerStream, TcpStream) {
