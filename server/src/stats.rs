@@ -74,6 +74,8 @@ struct ClientStats {
 	ip: Option<String>,
 	user: Option<String>,
 	age_secs: u64,
+	/// Disconnected for being over quota, and closing.
+	kicked: bool,
 	#[serde(flatten)]
 	traffic: TrafficStats,
 	streams: HashMap<String, StreamStats>,
@@ -93,6 +95,7 @@ impl From<&ClientEntry> for ClientStats {
 			ip: client.ip.map(|x| x.to_string()),
 			user: client.user().map(|x| x.id.to_string()),
 			age_secs: client.since.elapsed().as_secs(),
+			kicked: client.is_kicked(),
 			traffic: client.traffic().into(),
 			streams: streams(client.streams()),
 			relayed: streams(client.relayed()),

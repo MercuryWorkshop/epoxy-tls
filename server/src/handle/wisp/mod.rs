@@ -19,6 +19,7 @@ use wisp_mux::{
 
 use crate::{
 	forward::{forward, ForwardEnd, Frontend},
+	quota,
 	registry::ClientEntry,
 	task_set::TaskSet,
 	transport::WispTransport,
@@ -86,6 +87,7 @@ impl Frontend for WispFrontend {
 			ForwardEnd::Done => CloseReason::Voluntary,
 			ForwardEnd::Closed(reason) => reason,
 			ForwardEnd::Failed(_) => CloseReason::Unexpected,
+			ForwardEnd::Kicked(_) => CloseReason::ServerStreamThrottled,
 		};
 		let _ = self.closer.close(reason).await;
 	}
@@ -193,13 +195,30 @@ pub async fn handle_wisp(
 
 	let spawner = set.spawner();
 	set.spawn(async move {
-		while let Some((connect, stream)) = mux.wait_for_stream().await {
-			spawner.spawn(serve_mux_stream(ctx.clone(), connect, stream));
+		// identity is settled by now; no stream is accepted before the quota check
+		let kicked = quota::admit(&ctx.client).await.is_err()
+			|| loop {
+				select! {
+					biased;
+					_ = ctx.client.kicked() => break true,
+					stream = mux.wait_for_stream() => match stream {
+						Some((connect, stream)) => {
+							spawner.spawn(serve_mux_stream(ctx.clone(), connect, stream));
+						}
+						None => break false,
+					},
+				}
+			};
+
+		if kicked {
+			debug!("kicking wisp client {id}: {}", ctx.client.kick_reason());
+			let _ = mux
+				.close_with_reason(CloseReason::ServerStreamThrottled)
+				.await;
+		} else {
+			debug!("shutting down wisp client {id}");
+			let _ = mux.close().await;
 		}
-
-		debug!("shutting down wisp client {id}");
-
-		let _ = mux.close().await;
 		ctx.shutdown.notify(usize::MAX);
 
 		trace!("waiting for streams to close for wisp client {id}");

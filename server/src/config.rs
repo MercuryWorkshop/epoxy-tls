@@ -7,10 +7,10 @@ use std::{
 	time::Duration,
 };
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use cfg_if::cfg_if;
 use clap::{Parser, ValueEnum};
-use log::LevelFilter;
+use log::{warn, LevelFilter};
 use regex::RegexSet;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use wisp_mux::{
@@ -102,6 +102,51 @@ pub enum StatsEndpoint {
 	SeparateServer(BindAddr),
 }
 
+/// What to do with a new connection when the quota check fails.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckErrorPolicy {
+	/// Let the client in.
+	#[default]
+	Allow,
+	/// Turn the client away.
+	Deny,
+}
+
+/// Pushing per-user usage to an outside service, which can have users over their quota
+/// disconnected. See the README for the endpoints it has to implement.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatsPushConfig {
+	/// URL usage batches are sent to (http or https).
+	pub url: String,
+	/// URL each new connection's user is checked against before it may proceed (http or https).
+	/// Unset to only disconnect users named in push responses.
+	pub check_url: Option<String>,
+	/// Seconds between pushes.
+	pub interval: u64,
+	/// Seconds before a push is given up on; it is sent again at the next interval.
+	pub timeout: u64,
+	/// Seconds before a quota check is given up on, which `on_check_error` then decides.
+	/// Connecting clients wait for it when their user has no cached answer.
+	pub check_timeout: u64,
+	/// What to do with a connection whose quota check failed.
+	pub on_check_error: CheckErrorPolicy,
+	/// Seconds a user is let in without asking again after a check says it is not blocked.
+	pub allowed_cache: u64,
+	/// Seconds a user is turned away without asking again after a check or a push response
+	/// says it is blocked.
+	pub blocked_cache: u64,
+	/// Seconds to spend pushing the last batch on SIGTERM/SIGINT.
+	pub shutdown_timeout: u64,
+	/// Name of this server in pushes and checks, to tell several apart.
+	pub server_name: String,
+	/// Sent as `Authorization: Bearer <token>` to both URLs. Never serialized, so it stays out
+	/// of the stats output.
+	#[serde(skip_serializing)]
+	pub token: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -120,6 +165,9 @@ pub struct ServerConfig {
 
 	/// Where to listen for stats requests over HTTP.
 	pub stats_endpoint: Option<StatsEndpoint>,
+	/// Where to push per-user usage, and check users' quotas.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub stats_push: Option<StatsPushConfig>,
 
 	/// Whether or not to search for the x-real-ip or x-forwarded-for headers.
 	pub use_real_ip_headers: bool,
@@ -373,6 +421,9 @@ pub async fn validate_config_cache() {
 		CONFIG.server.ipv6_user_prefix <= 128,
 		"server.ipv6_user_prefix must be at most 128"
 	);
+	if let Some(push) = &CONFIG.server.stats_push {
+		push.validate().unwrap();
+	}
 	// constructs resolver
 	RESOLVER.clear_cache();
 }
@@ -393,6 +444,47 @@ impl StatsEndpoint {
 	}
 }
 
+impl Default for StatsPushConfig {
+	fn default() -> Self {
+		Self {
+			url: String::new(),
+			check_url: None,
+			interval: 60,
+			timeout: 10,
+			check_timeout: 2,
+			on_check_error: CheckErrorPolicy::default(),
+			allowed_cache: 60,
+			blocked_cache: 60,
+			shutdown_timeout: 5,
+			server_name: String::new(),
+			token: None,
+		}
+	}
+}
+
+impl StatsPushConfig {
+	#[doc(hidden)]
+	pub fn validate(&self) -> anyhow::Result<()> {
+		crate::push::parse_url(&self.url).context("invalid server.stats_push.url")?;
+		if let Some(url) = &self.check_url {
+			crate::push::parse_url(url).context("invalid server.stats_push.check_url")?;
+		}
+		for (name, value) in [
+			("interval", self.interval),
+			("timeout", self.timeout),
+			("check_timeout", self.check_timeout),
+		] {
+			if value == 0 {
+				bail!("server.stats_push.{name} must be positive");
+			}
+		}
+		if self.timeout >= self.interval {
+			warn!("server.stats_push.timeout is not shorter than its interval; slow pushes will delay the next ones");
+		}
+		Ok(())
+	}
+}
+
 impl Default for ServerConfig {
 	fn default() -> Self {
 		Self {
@@ -404,6 +496,7 @@ impl Default for ServerConfig {
 			tls_keypair: None,
 
 			stats_endpoint: None,
+			stats_push: None,
 
 			use_real_ip_headers: false,
 			real_ip_trusted_hops: 0,
@@ -664,4 +757,60 @@ pub struct Cli {
 	/// Show default config and exit.
 	#[arg(long)]
 	pub default_config: bool,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn stats_push_round_trips_without_its_token() {
+		let config = Config::de(
+			r#"
+[server]
+bind = ["tcp", "0.0.0.0:4000"]
+stats_endpoint = "/stats"
+
+[server.stats_push]
+url = "https://billing.internal/epoxy/usage"
+check_url = "https://billing.internal/epoxy/check"
+token = "secret"
+interval = 30
+on_check_error = "deny"
+"#,
+		)
+		.unwrap();
+
+		let push = config.server.stats_push.as_ref().unwrap();
+		assert_eq!(push.interval, 30);
+		assert_eq!(push.timeout, 10);
+		assert_eq!(push.on_check_error, CheckErrorPolicy::Deny);
+		assert_eq!(push.token.as_deref(), Some("secret"));
+		push.validate().unwrap();
+
+		let ser = config.ser().unwrap();
+		assert!(ser.contains("billing.internal/epoxy/check"), "{ser}");
+		assert!(!ser.contains("secret"), "{ser}");
+		let again = Config::de(&ser).unwrap();
+		assert_eq!(again.server.stats_push.unwrap().interval, 30);
+	}
+
+	#[test]
+	fn stats_push_validation() {
+		let push = |url: &str, interval| StatsPushConfig {
+			url: url.into(),
+			interval,
+			..StatsPushConfig::default()
+		};
+		assert!(push("http://127.0.0.1:9000/usage", 60).validate().is_ok());
+		assert!(push("", 60).validate().is_err());
+		assert!(push("ftp://host/", 60).validate().is_err());
+		assert!(push("http://host/", 0).validate().is_err());
+		assert!(StatsPushConfig {
+			check_url: Some("nope".into()),
+			..push("http://host/", 60)
+		}
+		.validate()
+		.is_err());
+	}
 }

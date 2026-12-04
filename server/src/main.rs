@@ -17,10 +17,11 @@ use hickory_resolver::{
 };
 use listener::{PeerAddr, ServerListener, ServerStream};
 use log::{debug, error, info, trace, warn};
+use push::PushHandle;
 use route::{route_stats, RouteResult, Routed};
 use stats::generate_stats;
 use tokio::{
-	runtime,
+	runtime, select,
 	signal::unix::{signal, SignalKind},
 	sync::oneshot,
 };
@@ -34,6 +35,10 @@ mod handle;
 mod limit;
 #[doc(hidden)]
 mod listener;
+#[doc(hidden)]
+mod push;
+#[doc(hidden)]
+mod quota;
 #[doc(hidden)]
 mod read_ahead;
 #[doc(hidden)]
@@ -217,17 +222,22 @@ fn threadpercore_main() -> Result<()> {
 	}
 
 	rt.block_on(async move {
-		spawn_aux();
+		let push = spawn_aux()?;
 
-		let wisp = Box::pin(
+		threads.push(Box::pin(
 			tokio::spawn(listen_wisp())
 				.map_err(|x| anyhow!(x))
 				.map(|x| x?),
-		) as Pin<Box<dyn Future<Output = Result<()>>>>;
+		));
+		if let Some(push) = push {
+			threads.push(Box::pin(async move {
+				shutdown_signal().await;
+				push.shutdown().await;
+				Ok(())
+			}));
+		}
 
-		select_all(threads.into_iter().chain(std::iter::once(wisp)))
-			.await
-			.0
+		select_all(threads).await.0
 	})
 }
 
@@ -255,13 +265,34 @@ fn threadpercore_init_thread<T: Send + 'static>(
 #[doc(hidden)]
 async fn async_main() -> Result<()> {
 	async_init().await;
-	spawn_aux();
-	listen_wisp().await
+	match spawn_aux()? {
+		Some(push) => select! {
+			res = listen_wisp() => res,
+			() = shutdown_signal() => {
+				push.shutdown().await;
+				Ok(())
+			}
+		},
+		None => listen_wisp().await,
+	}
 }
 
-/// Starts the stats signal handler and the separate stats listener, if configured.
+/// Resolves on SIGTERM or SIGINT.
 #[doc(hidden)]
-fn spawn_aux() {
+async fn shutdown_signal() {
+	let mut term = signal(SignalKind::terminate()).unwrap();
+	let mut int = signal(SignalKind::interrupt()).unwrap();
+	select! {
+		_ = term.recv() => {},
+		_ = int.recv() => {},
+	}
+	info!("shutting down; pushing the last usage");
+}
+
+/// Starts the stats signal handler, the separate stats listener and the usage pusher, if
+/// configured.
+#[doc(hidden)]
+fn spawn_aux() -> Result<Option<PushHandle>> {
 	tokio::spawn(listen_stats_cli());
 
 	if let Some(bind_addr) = CONFIG
@@ -276,6 +307,14 @@ fn spawn_aux() {
 			}
 		});
 	}
+
+	CONFIG
+		.server
+		.stats_push
+		.as_ref()
+		.map(push::spawn)
+		.transpose()
+		.context("failed to start pushing usage")
 }
 
 #[doc(hidden)]

@@ -5,6 +5,7 @@ use std::{
 	fmt,
 	net::{IpAddr, Ipv6Addr},
 	ops::Deref,
+	str::FromStr,
 	sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
@@ -38,6 +39,55 @@ impl fmt::Display for UserId {
 	}
 }
 
+/// The inverse of `Display`, for keys an outside service sends back. Addresses are canonicalized
+/// like [`derive`] does, so a parsed key equals the id of the clients it names.
+impl FromStr for UserId {
+	type Err = &'static str;
+
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		let (kind, rest) = s.split_once(':').ok_or("missing user kind")?;
+		match kind {
+			"user" => Ok(Self::Password(rest.to_string())),
+			"client" => rest
+				.parse()
+				.map(Self::Client)
+				.map_err(|_| "invalid client id"),
+			"ip" => {
+				let (addr, prefix) = match rest.rsplit_once('/') {
+					Some((addr, prefix)) => (
+						addr,
+						Some(prefix.parse::<u8>().map_err(|_| "invalid prefix")?),
+					),
+					None => (rest, None),
+				};
+				let addr = addr
+					.parse::<IpAddr>()
+					.map_err(|_| "invalid address")?
+					.to_canonical();
+				match (addr, prefix) {
+					(IpAddr::V4(_), None) => Ok(Self::Ip { addr, prefix: 32 }),
+					(IpAddr::V4(_), Some(_)) => Err("IPv4 users have no prefix"),
+					(IpAddr::V6(_), Some(129..)) => Err("prefix is longer than 128 bits"),
+					(IpAddr::V6(addr), prefix) => {
+						let prefix = prefix.unwrap_or(128);
+						Ok(Self::Ip {
+							addr: mask(addr, prefix).into(),
+							prefix,
+						})
+					}
+				}
+			}
+			_ => Err("unknown user kind"),
+		}
+	}
+}
+
+/// `addr` with all but its first `prefix` bits cleared.
+fn mask(addr: Ipv6Addr, prefix: u8) -> Ipv6Addr {
+	let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+	Ipv6Addr::from_bits(addr.to_bits() & mask)
+}
+
 /// The password user if authenticated, else the client IP unless it is loopback (likely a local
 /// reverse proxy without real-ip headers), else the client itself.
 pub fn derive(
@@ -57,9 +107,8 @@ pub fn derive(
 		},
 		Some(IpAddr::V6(addr)) if !addr.is_loopback() => {
 			let prefix = v6_prefix.min(128);
-			let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
 			UserId::Ip {
-				addr: Ipv6Addr::from_bits(addr.to_bits() & mask).into(),
+				addr: mask(addr, prefix).into(),
 				prefix,
 			}
 		}
@@ -99,6 +148,11 @@ static USERS: LazyLock<Mutex<HashMap<UserId, Slot>>> = LazyLock::new(Mutex::defa
 
 fn users() -> MutexGuard<'static, HashMap<UserId, Slot>> {
 	USERS.lock().expect("users lock was poisoned")
+}
+
+/// Whether any client currently belongs to `id`.
+pub fn is_live(id: &UserId) -> bool {
+	users().contains_key(id)
 }
 
 /// A client's membership in a user. The user is forgotten once its last client is gone.
@@ -192,6 +246,51 @@ mod tests {
 			derive(None, ip("::ffff:1.2.3.4"), client, 64).to_string(),
 			"ip:1.2.3.4"
 		);
+	}
+
+	#[test]
+	fn parse_round_trips_display() {
+		let client = Uuid::new_v4();
+		let ids = [
+			UserId::Password("alice".into()),
+			UserId::Password("has:colons/and slashes".into()),
+			UserId::Client(client),
+			derive(None, ip("1.2.3.4"), client, 64),
+			derive(None, ip("2001:db8:1:2::5"), client, 64),
+			derive(None, ip("2001:db8::5"), client, 128),
+			derive(None, ip("2001:db8::5"), client, 0),
+		];
+		for id in ids {
+			assert_eq!(id.to_string().parse::<UserId>(), Ok(id.clone()), "{id}");
+		}
+	}
+
+	#[test]
+	fn parse_canonicalizes() {
+		assert_eq!(
+			"ip:2001:db8::5/64".parse::<UserId>().unwrap().to_string(),
+			"ip:2001:db8::/64"
+		);
+		assert_eq!(
+			"ip:::ffff:1.2.3.4".parse::<UserId>().unwrap().to_string(),
+			"ip:1.2.3.4"
+		);
+	}
+
+	#[test]
+	fn parse_rejects_garbage() {
+		for key in [
+			"",
+			"alice",
+			"nope:alice",
+			"ip:1.2.3.4/24",
+			"ip:2001:db8::/129",
+			"ip:2001:db8::/x",
+			"ip:not-an-ip",
+			"client:not-a-uuid",
+		] {
+			assert!(key.parse::<UserId>().is_err(), "{key}");
+		}
 	}
 
 	#[test]

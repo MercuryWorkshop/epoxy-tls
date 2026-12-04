@@ -12,7 +12,8 @@ use tokio_websockets::{CloseCode, Message};
 use wisp_mux::packet::{ConnectPacket, StreamType};
 
 use crate::{
-	forward::{forward, ForwardEnd, Frontend},
+	forward::{forward_until_kicked, ForwardEnd, Frontend},
+	quota,
 	registry::ClientEntry,
 	transport::WsStream,
 	upstream::{self, ConnectError},
@@ -101,11 +102,12 @@ impl Frontend for WsFrontend {
 	}
 
 	async fn finish(self, end: ForwardEnd) {
-		let reason = match end {
-			ForwardEnd::Failed(err) => err.to_string(),
-			ForwardEnd::Done | ForwardEnd::Closed(_) => String::new(),
+		let (code, reason) = match end {
+			ForwardEnd::Failed(err) => (CloseCode::NORMAL_CLOSURE, err.to_string()),
+			ForwardEnd::Done | ForwardEnd::Closed(_) => (CloseCode::NORMAL_CLOSURE, String::new()),
+			ForwardEnd::Kicked(reason) => (CloseCode::POLICY_VIOLATION, reason.to_string()),
 		};
-		self.close(CloseCode::NORMAL_CLOSURE, &reason).await;
+		self.close(code, &reason).await;
 	}
 }
 
@@ -142,6 +144,11 @@ pub async fn handle_wsproxy(
 	client.attach_user(None);
 	let frontend = WsFrontend::new(ws);
 
+	if let Err(reason) = quota::admit(&client).await {
+		frontend.close(CloseCode::POLICY_VIOLATION, &reason).await;
+		return Ok(());
+	}
+
 	if udp && !CONFIG.stream.allow_wsproxy_udp {
 		frontend
 			.close(CloseCode::POLICY_VIOLATION, "udp is blocked")
@@ -176,7 +183,7 @@ pub async fn handle_wsproxy(
 		upstream.resolved
 	);
 
-	forward(upstream.kind, frontend, &handle).await;
+	forward_until_kicked(upstream.kind, frontend, &handle).await;
 
 	debug!(
 		"wsproxy client {} disconnected (stream {})",
