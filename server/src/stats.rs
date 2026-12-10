@@ -111,13 +111,18 @@ struct UserStats {
 }
 
 #[derive(Serialize)]
-struct ServerStats {
+struct DetailedServerStats {
 	config: String,
-	/// All traffic since startup.
-	totals: TrafficStats,
 	users: BTreeMap<String, UserStats>,
 	clients: HashMap<String, ClientStats>,
+}
+
+#[derive(Serialize)]
+struct ServerStats {
+	/// All traffic since startup.
+	totals: TrafficStats,
 	memory: MemoryStats,
+	detailed: Option<DetailedServerStats>,
 }
 
 pub fn generate_stats() -> anyhow::Result<String> {
@@ -136,29 +141,40 @@ pub fn generate_stats() -> anyhow::Result<String> {
 	let (entries, retired) = registry::snapshot();
 
 	let mut totals = TrafficStats::from(retired);
-	let mut users: BTreeMap<String, UserStats> = BTreeMap::new();
-	let mut clients = HashMap::with_capacity(entries.len());
-	for entry in &entries {
-		let stats = ClientStats::from(&**entry);
 
-		totals.up += stats.traffic.up;
-		totals.down += stats.traffic.down;
-		if let Some(user) = &stats.user {
-			let user = users.entry(user.clone()).or_default();
-			user.clients.push(entry.id.to_string());
-			user.traffic.up += stats.traffic.up;
-			user.traffic.down += stats.traffic.down;
-		}
+	let detailed = CONFIG
+		.server
+		.stats_endpoint_detailed
+		.then(|| {
+			let mut users: BTreeMap<String, UserStats> = BTreeMap::new();
+			let mut clients = HashMap::with_capacity(entries.len());
+			for entry in &entries {
+				let stats = ClientStats::from(&**entry);
 
-		clients.insert(entry.id.to_string(), stats);
-	}
+				totals.up += stats.traffic.up;
+				totals.down += stats.traffic.down;
+				if let Some(user) = &stats.user {
+					let user = users.entry(user.clone()).or_default();
+					user.clients.push(entry.id.to_string());
+					user.traffic.up += stats.traffic.up;
+					user.traffic.down += stats.traffic.down;
+				}
+
+				clients.insert(entry.id.to_string(), stats);
+			}
+
+			anyhow::Ok(DetailedServerStats {
+				config: CONFIG.ser()?,
+				users,
+				clients,
+			})
+		})
+		.transpose()?;
 
 	let stats = ServerStats {
-		config: CONFIG.ser()?,
 		totals,
-		users,
-		clients,
 		memory,
+		detailed,
 	};
 
 	Ok(serde_json::to_string_pretty(&stats)?)

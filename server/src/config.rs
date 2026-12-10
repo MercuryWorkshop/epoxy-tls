@@ -180,6 +180,8 @@ pub struct ServerConfig {
 
 	/// Where to listen for stats requests over HTTP.
 	pub stats_endpoint: Option<StatsEndpoint>,
+	/// Whether to include config, users, and clients info in the endpoint.
+	pub stats_endpoint_detailed: bool,
 	/// Where to push per-user usage, and check users' quotas.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stats_push: Option<StatsPushConfig>,
@@ -527,6 +529,7 @@ impl Default for ServerConfig {
 			tls_keypair: None,
 
 			stats_endpoint: None,
+			stats_endpoint_detailed: false,
 			stats_push: None,
 
 			use_real_ip_headers: false,
