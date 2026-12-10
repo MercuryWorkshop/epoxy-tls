@@ -19,7 +19,7 @@ use tokio::{
 use crate::{
 	config::{CheckErrorPolicy, StatsPushConfig},
 	push::wire::{CheckResponse, Disconnect},
-	registry::{self, ClientEntry, DEFAULT_KICK_REASON},
+	registry::{self, ClientEntry, Kick, DEFAULT_KICK_REASON},
 	user::UserId,
 };
 
@@ -141,7 +141,7 @@ impl Quota {
 					"turning away client {} of blocked user {id}: {reason}",
 					client.id
 				);
-				client.kick(reason.clone());
+				client.kick(Kick::Blocked(reason.clone()));
 				Err(reason.clone())
 			}
 		}
@@ -474,7 +474,7 @@ mod tests {
 
 		quota.disconnect(disconnect(&alice));
 		assert!(a.entry().is_kicked());
-		assert_eq!(a.entry().kick_reason().as_ref(), "over quota");
+		assert_eq!(a.entry().kick_reason(), Kick::Blocked("over quota".into()));
 		assert!(!b.entry().is_kicked());
 
 		assert_eq!(

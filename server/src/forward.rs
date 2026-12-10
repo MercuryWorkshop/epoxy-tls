@@ -5,7 +5,6 @@ use std::{
 	future::{poll_fn, Future},
 	io::{self, ErrorKind, IoSlice},
 	pin::{pin, Pin},
-	sync::Arc,
 	task::Poll,
 };
 
@@ -20,7 +19,7 @@ use wisp_mux::{packet::CloseReason, stream::MuxStream};
 
 use crate::{
 	limit::{Lane, Metered},
-	registry::StreamHandle,
+	registry::{Kick, StreamHandle},
 	upstream::{UdpUpstream, UpstreamKind},
 	CONFIG,
 };
@@ -33,7 +32,7 @@ pub enum ForwardEnd {
 	Closed(CloseReason),
 	Failed(anyhow::Error),
 	/// The client was kicked, for this reason.
-	Kicked(Arc<str>),
+	Kicked(Kick),
 }
 
 impl<E: Into<anyhow::Error>> From<Result<(), E>> for ForwardEnd {
@@ -89,7 +88,7 @@ pub fn forward_until_kicked<'a, F: Frontend + 'a>(
 
 /// [`forward`], with the lanes and the future that resolves once the client is kicked made by
 /// `setup`. They are made in place rather than passed in, which would hold them twice.
-async fn forward_until<F: Frontend, K: Future<Output = Arc<str>>>(
+async fn forward_until<F: Frontend, K: Future<Output = Kick>>(
 	kind: UpstreamKind,
 	mut frontend: F,
 	setup: impl FnOnce() -> ((Lane, Lane), K),
@@ -428,6 +427,7 @@ async fn pump(
 mod tests {
 	use std::{
 		convert::Infallible,
+		sync::Arc,
 		task::Context,
 		time::{Duration, Instant},
 	};
@@ -681,7 +681,7 @@ mod tests {
 		let (_to_server, frontend) = TestFrontend::new();
 		let (end_tx, end_rx) = oneshot::channel();
 		let (_, up, down) = lanes();
-		let (kick_tx, kick_rx) = oneshot::channel::<Arc<str>>();
+		let (kick_tx, kick_rx) = oneshot::channel::<Kick>();
 
 		let forwarding = tokio::spawn(forward_until(
 			UpstreamKind::Tcp(near),
@@ -691,7 +691,7 @@ mod tests {
 		tokio::time::sleep(Duration::from_millis(20)).await;
 		assert!(!forwarding.is_finished());
 
-		kick_tx.send("over quota".into()).unwrap();
+		kick_tx.send(Kick::Blocked("over quota".into())).unwrap();
 		assert_eq!(end_rx.await.unwrap(), "kicked: over quota");
 		forwarding.await.unwrap();
 		// the upstream is closed too

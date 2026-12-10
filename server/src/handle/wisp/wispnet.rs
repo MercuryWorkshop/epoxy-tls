@@ -190,16 +190,13 @@ pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> 
 	// probably the only time someone would do this
 	let ret = select! {
 		ret = &mut fut => ret,
-		reason = client.kicked() => {
-			debug!("kicking wispnet client {}: {reason}", client.id);
+		kick = client.kicked() => {
+			debug!("kicking wispnet client {}: {kick}", client.id);
 			let server = WISPNET_SERVERS.lock().await.remove(&net_id);
 			// the multiplexor has to keep running to send the close
 			let close = async {
 				if let Some(server) = server {
-					let _ = server
-						.mux
-						.close_with_reason(CloseReason::ServerStreamThrottled)
-						.await;
+					let _ = server.mux.close_with_reason(kick.close_reason()).await;
 				}
 			};
 			tokio::join!(close, &mut fut).1

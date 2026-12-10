@@ -6,12 +6,13 @@ use std::{
 	future::Future,
 	net::IpAddr,
 	sync::{
-		atomic::{AtomicU64, Ordering::Relaxed},
+		atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 		Arc, LazyLock, Mutex, MutexGuard, OnceLock,
 	},
 	time::Instant,
 };
 
+use event_listener::Event;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wisp_mux::packet::ConnectPacket;
@@ -26,6 +27,24 @@ use crate::{
 
 /// Why a client was kicked, when no reason was given.
 pub const DEFAULT_KICK_REASON: &str = "quota exceeded";
+
+/// Why a client was kicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kick {
+	/// Its user is over quota, for this reason.
+	Blocked(Arc<str>),
+	/// The server is shutting down.
+	Shutdown,
+}
+
+impl fmt::Display for Kick {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Blocked(reason) => f.write_str(reason),
+			Self::Shutdown => f.write_str("server is shutting down"),
+		}
+	}
+}
 
 /// Byte counters. `up` is client → upstream, `down` is upstream → client.
 #[derive(Default)]
@@ -85,7 +104,7 @@ pub struct ClientEntry {
 	closed: Traffic,
 	/// Cancelled to disconnect the client; its handler closes it with `kick_reason`.
 	kick: CancellationToken,
-	kick_reason: OnceLock<Arc<str>>,
+	kick_reason: OnceLock<Kick>,
 }
 
 pub struct StreamEntry {
@@ -96,6 +115,11 @@ pub struct StreamEntry {
 }
 
 static CLIENTS: LazyLock<Mutex<HashMap<Uuid, Arc<ClientEntry>>>> = LazyLock::new(Mutex::default);
+/// Set by [`shut_down`], after which clients are kicked as they register. Only touched with
+/// `CLIENTS` locked, so no client registers unkicked after it is set.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// Notified when the last connected client disconnects.
+static EMPTIED: Event = Event::new();
 /// Traffic of disconnected clients.
 static RETIRED: Traffic = Traffic::new();
 /// Clients that disconnected since the usage pusher last looked. `None` while nothing pushes
@@ -128,7 +152,11 @@ pub fn register_client(kind: ClientKind, peer: PeerAddr, real_ip: Option<IpAddr>
 		kick: CancellationToken::new(),
 		kick_reason: OnceLock::new(),
 	});
-	lock(&CLIENTS).insert(entry.id, entry.clone());
+	let mut clients = lock(&CLIENTS);
+	if SHUTTING_DOWN.load(Relaxed) {
+		entry.kick(Kick::Shutdown);
+	}
+	clients.insert(entry.id, entry.clone());
 	ClientGuard(entry)
 }
 
@@ -154,6 +182,34 @@ pub fn usage_snapshot() -> (Vec<Arc<ClientEntry>>, Vec<Departed>) {
 	(clients.values().cloned().collect(), departed)
 }
 
+/// Kicks every connected client, and every client that connects from now on, for the server
+/// shutting down. Returns how many were connected.
+pub fn shut_down() -> usize {
+	let clients = lock(&CLIENTS);
+	SHUTTING_DOWN.store(true, Relaxed);
+	for client in clients.values() {
+		client.kick(Kick::Shutdown);
+	}
+	clients.len()
+}
+
+/// How many clients are connected.
+pub fn connected() -> usize {
+	lock(&CLIENTS).len()
+}
+
+/// Resolves once no client is connected.
+pub async fn emptied() {
+	loop {
+		// listening before looking, so a disconnect in between is not missed
+		let listener = EMPTIED.listen();
+		if lock(&CLIENTS).is_empty() {
+			return;
+		}
+		listener.await;
+	}
+}
+
 /// Kicks every connected client of the given users. Returns how many were kicked.
 pub fn kick_users(users: &HashMap<UserId, Arc<str>>) -> usize {
 	if !users.keys().any(user::is_live) {
@@ -164,7 +220,7 @@ pub fn kick_users(users: &HashMap<UserId, Arc<str>>) -> usize {
 	let mut kicked = 0;
 	for client in clients.values() {
 		if let Some(reason) = client.user().and_then(|x| users.get(&x.id)) {
-			client.kick(reason.clone());
+			client.kick(Kick::Blocked(reason.clone()));
 			kicked += 1;
 		}
 	}
@@ -191,7 +247,7 @@ impl ClientEntry {
 
 	/// Disconnects this client: its handler closes it, giving `reason` where the protocol can.
 	/// The first reason given is kept.
-	pub fn kick(&self, reason: Arc<str>) {
+	pub fn kick(&self, reason: Kick) {
 		let _ = self.kick_reason.set(reason);
 		self.kick.cancel();
 	}
@@ -201,16 +257,16 @@ impl ClientEntry {
 	}
 
 	/// Resolves with the reason once the client is kicked.
-	pub async fn kicked(&self) -> Arc<str> {
+	pub async fn kicked(&self) -> Kick {
 		self.kick.cancelled().await;
 		self.kick_reason()
 	}
 
-	pub fn kick_reason(&self) -> Arc<str> {
+	pub fn kick_reason(&self) -> Kick {
 		self.kick_reason
 			.get()
 			.cloned()
-			.unwrap_or_else(|| DEFAULT_KICK_REASON.into())
+			.unwrap_or_else(|| Kick::Blocked(DEFAULT_KICK_REASON.into()))
 	}
 
 	pub fn open_stream(
@@ -292,6 +348,11 @@ impl Drop for ClientGuard {
 				traffic,
 			});
 		}
+		let empty = clients.is_empty();
+		drop(clients);
+		if empty {
+			EMPTIED.notify(usize::MAX);
+		}
 	}
 }
 
@@ -330,7 +391,7 @@ impl StreamHandle {
 	}
 
 	/// Resolves with the reason once the opening client is kicked.
-	pub fn kicked(&self) -> impl Future<Output = Arc<str>> + Send + '_ {
+	pub fn kicked(&self) -> impl Future<Output = Kick> + Send + '_ {
 		self.owner.kicked()
 	}
 }
@@ -372,15 +433,18 @@ pub mod tests {
 		let guard = client(&unique_user());
 		let client = guard.entry();
 		assert!(!client.is_kicked());
-		assert_eq!(&*client.kick_reason(), DEFAULT_KICK_REASON);
+		assert_eq!(
+			client.kick_reason(),
+			Kick::Blocked(DEFAULT_KICK_REASON.into())
+		);
 
-		client.kick("first".into());
-		client.kick("second".into());
+		client.kick(Kick::Blocked("first".into()));
+		client.kick(Kick::Shutdown);
 		assert!(client.is_kicked());
 		let reason = tokio::time::timeout(Duration::from_secs(1), client.kicked())
 			.await
 			.unwrap();
-		assert_eq!(&*reason, "first");
+		assert_eq!(reason, Kick::Blocked("first".into()));
 	}
 
 	#[test]
@@ -393,7 +457,7 @@ pub mod tests {
 		let users = HashMap::from([(UserId::Password(alice), Arc::<str>::from("over"))]);
 		assert_eq!(kick_users(&users), 2);
 		assert!(a1.entry().is_kicked() && a2.entry().is_kicked());
-		assert_eq!(&*a1.entry().kick_reason(), "over");
+		assert_eq!(a1.entry().kick_reason(), Kick::Blocked("over".into()));
 		assert!(!b.entry().is_kicked());
 
 		let nobody = HashMap::from([(UserId::Password(unique_user()), Arc::<str>::from("x"))]);

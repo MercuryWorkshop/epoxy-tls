@@ -150,7 +150,7 @@ pub struct StatsPushConfig {
 	/// Seconds a user is turned away without asking again after a check or a push response
 	/// says it is blocked.
 	pub blocked_cache: u64,
-	/// Seconds to spend pushing the last batch on SIGTERM/SIGINT.
+	/// Seconds to spend pushing the last batch on SIGTERM, SIGINT or SIGUSR2.
 	pub shutdown_timeout: u64,
 	/// Name of this server in pushes and checks, to tell several apart.
 	pub server_name: String,
@@ -206,6 +206,9 @@ pub struct ServerConfig {
 	/// Seconds between WebSocket pings sent to wisp clients, which keep proxies in front of the
 	/// server (and clients) from closing connections that have gone idle. Unset to send none.
 	pub websocket_keepalive: Option<u64>,
+	/// Seconds to wait on SIGUSR2 for disconnected clients to finish closing before the last
+	/// usage push and exit.
+	pub graceful_shutdown_timeout: u64,
 
 	/// Server log level.
 	pub log_level: LevelFilter,
@@ -540,6 +543,7 @@ impl Default for ServerConfig {
 
 			max_message_size: 64 * 1024,
 			websocket_keepalive: None,
+			graceful_shutdown_timeout: 10,
 
 			log_level: LevelFilter::Info,
 			runtime: RuntimeFlavor::default(),

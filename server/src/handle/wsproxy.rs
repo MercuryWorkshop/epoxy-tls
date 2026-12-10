@@ -14,7 +14,7 @@ use wisp_mux::packet::{ConnectPacket, StreamType};
 use crate::{
 	forward::{forward_until_kicked, ForwardEnd, Frontend},
 	quota,
-	registry::ClientEntry,
+	registry::{ClientEntry, Kick},
 	transport::WsStream,
 	upstream::{self, ConnectError},
 	CONFIG,
@@ -105,7 +105,10 @@ impl Frontend for WsFrontend {
 		let (code, reason) = match end {
 			ForwardEnd::Failed(err) => (CloseCode::NORMAL_CLOSURE, err.to_string()),
 			ForwardEnd::Done | ForwardEnd::Closed(_) => (CloseCode::NORMAL_CLOSURE, String::new()),
-			ForwardEnd::Kicked(reason) => (CloseCode::POLICY_VIOLATION, reason.to_string()),
+			ForwardEnd::Kicked(Kick::Blocked(reason)) => {
+				(CloseCode::POLICY_VIOLATION, reason.to_string())
+			}
+			ForwardEnd::Kicked(kick @ Kick::Shutdown) => (CloseCode::GOING_AWAY, kick.to_string()),
 		};
 		self.close(code, &reason).await;
 	}

@@ -161,6 +161,9 @@ impl ServerListener {
 		if CONFIG.server.runtime.is_thread_per_core() {
 			let listener = TcpSocket::new_v4()?;
 			listener
+				.set_reuseaddr(true)
+				.context("failed to set SO_REUSEADDR")?;
+			listener
 				.set_reuseport(true)
 				.context("failed to set SO_REUSEPORT")?;
 			listener

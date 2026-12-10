@@ -3,7 +3,14 @@
 #![deny(clippy::todo)]
 #![allow(unexpected_cfgs)]
 
-use std::{fs::read_to_string, future::Future, net::IpAddr, pin::Pin, sync::LazyLock};
+use std::{
+	fs::read_to_string,
+	future::{pending, Future},
+	net::IpAddr,
+	pin::Pin,
+	sync::LazyLock,
+	time::Duration,
+};
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
@@ -24,7 +31,9 @@ use tokio::{
 	runtime, select,
 	signal::unix::{signal, SignalKind},
 	sync::oneshot,
+	time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 pub mod config;
 #[doc(hidden)]
@@ -149,6 +158,10 @@ pub static RESOLVER: LazyLock<Resolver> = LazyLock::new(|| {
 	}
 });
 
+/// Cancelled on SIGUSR2, which closes the listener (every thread's, in thread-per-core mode).
+#[doc(hidden)]
+static STOP_ACCEPTING: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
+
 #[doc(hidden)]
 #[global_allocator]
 static JEMALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -229,13 +242,7 @@ fn threadpercore_main() -> Result<()> {
 				.map_err(|x| anyhow!(x))
 				.map(|x| x?),
 		));
-		if let Some(push) = push {
-			threads.push(Box::pin(async move {
-				shutdown_signal().await;
-				push.shutdown().await;
-				Ok(())
-			}));
-		}
+		threads.push(Box::pin(shutdown(push).map(Ok)));
 
 		select_all(threads).await.0
 	})
@@ -265,28 +272,73 @@ fn threadpercore_init_thread<T: Send + 'static>(
 #[doc(hidden)]
 async fn async_main() -> Result<()> {
 	async_init().await;
-	match spawn_aux()? {
-		Some(push) => select! {
-			res = listen_wisp() => res,
-			() = shutdown_signal() => {
-				push.shutdown().await;
-				Ok(())
-			}
-		},
-		None => listen_wisp().await,
+	let push = spawn_aux()?;
+	select! {
+		res = listen_wisp() => res,
+		() = shutdown(push) => Ok(()),
 	}
 }
 
-/// Resolves on SIGTERM or SIGINT.
+/// How the server was asked to shut down.
 #[doc(hidden)]
-async fn shutdown_signal() {
-	let mut term = signal(SignalKind::terminate()).unwrap();
-	let mut int = signal(SignalKind::interrupt()).unwrap();
+enum Shutdown {
+	/// SIGTERM or SIGINT: push the last usage and exit.
+	Now,
+	/// SIGUSR2: stop accepting, disconnect every client, then push the last usage and exit.
+	Graceful,
+}
+
+/// Resolves on SIGUSR2, or on SIGTERM or SIGINT if `catch_term`. Otherwise those two are left to
+/// kill the process.
+#[doc(hidden)]
+async fn shutdown_signal(catch_term: bool) -> Shutdown {
+	let mut usr2 = signal(SignalKind::user_defined2()).unwrap();
+	let term = async {
+		if !catch_term {
+			return pending().await;
+		}
+		let mut term = signal(SignalKind::terminate()).unwrap();
+		let mut int = signal(SignalKind::interrupt()).unwrap();
+		select! {
+			_ = term.recv() => {},
+			_ = int.recv() => {},
+		}
+	};
 	select! {
-		_ = term.recv() => {},
-		_ = int.recv() => {},
+		_ = usr2.recv() => Shutdown::Graceful,
+		() = term => Shutdown::Now,
 	}
-	info!("shutting down; pushing the last usage");
+}
+
+/// Waits for a shutdown signal, then shuts down, short of exiting.
+#[doc(hidden)]
+async fn shutdown(push: Option<PushHandle>) {
+	match shutdown_signal(push.is_some()).await {
+		Shutdown::Now => info!("shutting down"),
+		Shutdown::Graceful => {
+			STOP_ACCEPTING.cancel();
+			let clients = registry::shut_down();
+			info!("shutting down gracefully: stopped accepting, disconnecting {clients} clients");
+
+			let limit = CONFIG.server.graceful_shutdown_timeout;
+			if timeout(Duration::from_secs(limit), registry::emptied())
+				.await
+				.is_ok()
+			{
+				info!("all clients disconnected");
+			} else {
+				warn!(
+					"{} clients were still connected after {limit}s; exiting anyway",
+					registry::connected()
+				);
+			}
+		}
+	}
+
+	if let Some(push) = push {
+		info!("pushing the last usage");
+		push.shutdown().await;
+	}
 }
 
 /// Starts the stats signal handler, the separate stats listener and the usage pusher, if
@@ -338,13 +390,20 @@ async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
 	accept_loop(listener, |stream, _| route_stats(stream)).await
 }
 
+/// Accepts clients until SIGUSR2, then closes the listener. Only returns if it fails: the
+/// clients it accepted are served on its runtime, which in thread-per-core mode is its own and
+/// has to keep running until the process exits.
 #[doc(hidden)]
 async fn listen_wisp() -> Result<()> {
 	let listener = ServerListener::new(&CONFIG.server.bind)
 		.await
 		.with_context(|| format!("failed to bind to address {}", CONFIG.server.bind.1))?;
 
-	accept_loop(listener, serve_client).await
+	select! {
+		res = accept_loop(listener, serve_client) => return res,
+		() = STOP_ACCEPTING.cancelled() => {},
+	}
+	pending().await
 }
 
 /// Accepts forever, running `handler` (after any TLS handshake) in its own task per connection.

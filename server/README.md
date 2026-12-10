@@ -16,6 +16,11 @@ You can optionally add the environment variable `RUSTFLAGS="-C target-cpu=native
 
 The defaults can be printed with the command line option `--default-config` and the configuration file format can be changed from the default of TOML with the command line option `--format`. Documentation for the available configuration options is in [`src/config.rs`](src/config.rs).
 
+## Signals
+- `SIGUSR1` logs the server's stats.
+- `SIGUSR2` shuts down gracefully: the server stops accepting connections, disconnects every client (wisp connections are closed with reason `0x02`, wsproxy websockets with code 1001), waits up to `server.graceful_shutdown_timeout` seconds for them to finish closing, pushes the last usage if `[server.stats_push]` is set, and exits.
+- `SIGTERM` and `SIGINT` exit right away. With `[server.stats_push]` set, the last usage is pushed first.
+
 ## Usage push and quotas
 With `[server.stats_push]` set, the server pushes how many bytes each user moved to an outside service, which can have users disconnected. A user is `user:<name>` for password-extension users, `ip:<addr>` (IPv6 masked to `server.ipv6_user_prefix` bits, as `ip:<addr>/<prefix>`) for everyone else, or `client:<uuid>` when nothing better is known (such as loopback clients behind a proxy without real IP headers).
 

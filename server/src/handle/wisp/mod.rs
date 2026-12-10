@@ -20,7 +20,7 @@ use wisp_mux::{
 use crate::{
 	forward::{forward, ForwardEnd, Frontend},
 	quota,
-	registry::ClientEntry,
+	registry::{ClientEntry, Kick},
 	task_set::TaskSet,
 	transport::WispTransport,
 	upstream::{self, ConnectError},
@@ -34,6 +34,15 @@ pub struct WispCtx {
 	pub shutdown: Event,
 	#[cfg(feature = "twisp")]
 	pub twisp: twisp::TwispMap,
+}
+
+impl Kick {
+	fn close_reason(&self) -> CloseReason {
+		match self {
+			Self::Blocked(_) => CloseReason::ServerStreamThrottled,
+			Self::Shutdown => CloseReason::Voluntary,
+		}
+	}
 }
 
 impl ConnectError {
@@ -87,7 +96,7 @@ impl Frontend for WispFrontend {
 			ForwardEnd::Done => CloseReason::Voluntary,
 			ForwardEnd::Closed(reason) => reason,
 			ForwardEnd::Failed(_) => CloseReason::Unexpected,
-			ForwardEnd::Kicked(_) => CloseReason::ServerStreamThrottled,
+			ForwardEnd::Kicked(kick) => kick.close_reason(),
 		};
 		let _ = self.closer.close(reason).await;
 	}
@@ -211,10 +220,9 @@ pub async fn handle_wisp(
 			};
 
 		if kicked {
-			debug!("kicking wisp client {id}: {}", ctx.client.kick_reason());
-			let _ = mux
-				.close_with_reason(CloseReason::ServerStreamThrottled)
-				.await;
+			let kick = ctx.client.kick_reason();
+			debug!("kicking wisp client {id}: {kick}");
+			let _ = mux.close_with_reason(kick.close_reason()).await;
 		} else {
 			debug!("shutting down wisp client {id}");
 			let _ = mux.close().await;
