@@ -45,6 +45,8 @@ mod limit;
 #[doc(hidden)]
 mod listener;
 #[doc(hidden)]
+mod probe;
+#[doc(hidden)]
 mod push;
 #[doc(hidden)]
 mod quota;
@@ -158,7 +160,8 @@ pub static RESOLVER: LazyLock<Resolver> = LazyLock::new(|| {
 	}
 });
 
-/// Cancelled on SIGUSR2, which closes the listener (every thread's, in thread-per-core mode).
+/// Cancelled on SIGUSR2, which closes the listener (every thread's, in thread-per-core mode) and
+/// shows the server as shutting down in the stats.
 #[doc(hidden)]
 static STOP_ACCEPTING: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
 
@@ -341,11 +344,15 @@ async fn shutdown(push: Option<PushHandle>) {
 	}
 }
 
-/// Starts the stats signal handler, the separate stats listener and the usage pusher, if
-/// configured.
+/// Starts the stats signal handler, and the separate stats listener, health probe and usage
+/// pusher, if configured.
 #[doc(hidden)]
 fn spawn_aux() -> Result<Option<PushHandle>> {
 	tokio::spawn(listen_stats_cli());
+
+	if let Some(probe) = &CONFIG.server.health_probe {
+		probe::spawn(probe).context("failed to start the health probe")?;
+	}
 
 	if let Some(bind_addr) = CONFIG
 		.server

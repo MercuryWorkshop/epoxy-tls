@@ -4,8 +4,9 @@ use serde::Serialize;
 use wisp_mux::packet::{ConnectPacket, StreamType};
 
 use crate::{
+	probe,
 	registry::{self, ClientEntry, StreamEntry},
-	CONFIG,
+	CONFIG, STOP_ACCEPTING,
 };
 
 fn format_stream_type(stream_type: StreamType) -> &'static str {
@@ -118,7 +119,17 @@ struct DetailedServerStats {
 }
 
 #[derive(Serialize)]
+struct StatusStats {
+	/// Whether SIGUSR2 was received: the server has stopped accepting connections, and exits
+	/// once its clients have closed or `graceful_shutdown_timeout` has passed.
+	shutting_down: bool,
+	/// `None` unless `server.health_probe` is set.
+	probe: Option<probe::ProbeStats>,
+}
+
+#[derive(Serialize)]
 struct ServerStats {
+	status: StatusStats,
 	/// All traffic since startup.
 	totals: TrafficStats,
 	memory: MemoryStats,
@@ -172,6 +183,10 @@ pub fn generate_stats() -> anyhow::Result<String> {
 		.transpose()?;
 
 	let stats = ServerStats {
+		status: StatusStats {
+			shutting_down: STOP_ACCEPTING.is_cancelled(),
+			probe: probe::stats(),
+		},
 		totals,
 		memory,
 		detailed,

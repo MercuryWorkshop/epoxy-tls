@@ -27,9 +27,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub use self::http::{auth_header, parse_url};
+pub use self::http::{auth_header, is_https, parse_url};
 use self::{
-	http::{is_https, CheckTarget, PushTarget, Receiver},
+	http::{CheckTarget, PushTarget, Receiver},
 	ledger::{Ledger, Open, Sample},
 	wire::{Batch, Disconnect, PushResponse, UserUsage, VERSION},
 };

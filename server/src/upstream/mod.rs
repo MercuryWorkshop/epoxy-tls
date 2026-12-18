@@ -14,6 +14,7 @@ use base64::{prelude::BASE64_STANDARD, Engine};
 use fast_socks5::{
 	client::{Socks5Datagram, Socks5Stream},
 	util::target_addr::TargetAddr,
+	Socks5Command,
 };
 use log::debug;
 use tokio::net::{TcpStream, UdpSocket};
@@ -167,18 +168,50 @@ pub async fn connect(packet: ConnectPacket) -> Result<Upstream, ConnectError> {
 	})
 }
 
+/// A step of connecting to a TCP upstream, for telling where it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpStep {
+	/// Connecting to the destination directly.
+	Connect,
+	/// Connecting to the SOCKS5 proxy.
+	Socks5Connect,
+	/// Agreeing on (no) authentication with the proxy.
+	Socks5Handshake,
+	/// Having the proxy connect to the destination.
+	Socks5Request,
+}
+
 async fn connect_tcp(target: SocketAddr) -> anyhow::Result<TcpStream> {
-	let stream = if let Some(socks5) = CONFIG.stream.socks5_server() {
-		Socks5Stream::connect(
-			socks5,
-			target.ip().to_string(),
-			target.port(),
-			fast_socks5::client::Config::default(),
-		)
-		.await
-		.with_context(|| format!("failed to connect to {target} over socks5 {socks5}"))?
-		.get_socket()
+	connect_tcp_via(target, CONFIG.stream.socks5_server(), |_| {}).await
+}
+
+/// Connects to `target`, through the SOCKS5 proxy `socks5` if there is one, calling `step` as each
+/// step starts. An error belongs to the last step started.
+pub async fn connect_tcp_via(
+	target: SocketAddr,
+	socks5: Option<SocketAddr>,
+	mut step: impl FnMut(TcpStep),
+) -> anyhow::Result<TcpStream> {
+	let stream = if let Some(socks5) = socks5 {
+		step(TcpStep::Socks5Connect);
+		let stream = TcpStream::connect(socks5)
+			.await
+			.with_context(|| format!("failed to connect to socks5 {socks5}"))?;
+
+		step(TcpStep::Socks5Handshake);
+		let mut stream =
+			Socks5Stream::use_stream(stream, None, fast_socks5::client::Config::default())
+				.await
+				.with_context(|| format!("failed to handshake with socks5 {socks5}"))?;
+
+		step(TcpStep::Socks5Request);
+		stream
+			.request(Socks5Command::TCPConnect, TargetAddr::Ip(target))
+			.await
+			.with_context(|| format!("failed to connect to {target} over socks5 {socks5}"))?;
+		stream.get_socket()
 	} else {
+		step(TcpStep::Connect);
 		TcpStream::connect(target)
 			.await
 			.with_context(|| format!("failed to connect to {target}"))?

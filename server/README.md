@@ -21,6 +21,32 @@ The defaults can be printed with the command line option `--default-config` and 
 - `SIGUSR2` shuts down gracefully: the server stops accepting connections, disconnects every client (wisp connections are closed with reason `0x02`, wsproxy websockets with code 1001), waits up to `server.graceful_shutdown_timeout` seconds for them to finish closing, pushes the last usage if `[server.stats_push]` is set, and exits.
 - `SIGTERM` and `SIGINT` exit right away. With `[server.stats_push]` set, the last usage is pushed first.
 
+## Status
+The stats (from `server.stats_endpoint`, or logged on `SIGUSR1`) start with a `status` section:
+```json
+"status": {
+  "shutting_down": false,
+  "probe": {
+    "status": "failing",
+    "consecutive_failures": 3,
+    "last_success_secs_ago": 185,
+    "last": {
+      "secs_ago": 5,
+      "ms": 3,
+      "addr": "93.184.215.14:80",
+      "http_status": null,
+      "stages": [
+        { "stage": "dns", "ms": 2 },
+        { "stage": "socks5_connect", "ms": 1, "error": "failed to connect to socks5 127.0.0.1:1080: Connection refused (os error 111)" }
+      ]
+    }
+  }
+}
+```
+- `shutting_down` is `true` once `SIGUSR2` has been received. The listener is closed by then, so only a stats endpoint on its own address (`stats_endpoint = ["tcp", "<addr>"]`) can still be asked.
+- `probe` is `null` unless `[server.health_probe]` is set. Then, at startup and every `interval` seconds, the server sends a `GET` to `url` the way it connects TCP streams: resolved with the same resolver and `resolve_ipv6`, and through `stream.socks5_server` if that is set, but without the stream destination rules. `status` is `pending` until the first probe finishes, then `ok` if the last one got a `2xx` or `3xx` answer (redirects are not followed) within `timeout`, and `failing` if not.
+- `stages` are the steps the last probe started, in order. When it failed, the last one has the `error`. They are `dns` (skipped for an IP address), either `connect` or `socks5_connect`, `socks5_handshake` and `socks5_request`, `tls` (https only), and `http` (up to the answer's status line). A failure in `socks5_connect` or `socks5_handshake` means the proxy is down or misbehaving; one in `socks5_request` means the proxy is up but could not reach the destination.
+
 ## Usage push and quotas
 With `[server.stats_push]` set, the server pushes how many bytes each user moved to an outside service, which can have users disconnected. A user is `user:<name>` for password-extension users, `ip:<addr>` (IPv6 masked to `server.ipv6_user_prefix` bits, as `ip:<addr>/<prefix>`) for everyone else, or `client:<uuid>` when nothing better is known (such as loopback clients behind a proxy without real IP headers).
 

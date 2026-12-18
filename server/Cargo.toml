@@ -21,7 +21,7 @@ fast-socks5 = "1.0.0"
 futures-util = "0.3.30"
 hickory-resolver = "0.26.1"
 http-body-util = "0.1.2"
-hyper = { version = "1.4.1", features = ["server", "http1"] }
+hyper = { version = "1.4.1", features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1.7", features = ["client-legacy", "http1", "tokio"] }
 libc = { version = "0.2.158", optional = true }

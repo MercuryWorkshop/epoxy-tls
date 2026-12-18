@@ -162,6 +162,23 @@ pub struct StatsPushConfig {
 	pub token_header: Option<String>,
 }
 
+/// Checking the path streams take out of the server by fetching a URL through it every so
+/// often. The result is in the stats' `status.probe`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthProbeConfig {
+	/// URL to `GET` (http or https). It is resolved like stream destinations (with `dns_servers`
+	/// and `resolve_ipv6`) and fetched over `socks5_server` if that is set, but the stream
+	/// destination rules (hosts, ports, address ranges) do not apply to it. Any `2xx` or `3xx`
+	/// answer is a success.
+	pub url: String,
+	/// Seconds between probes. The first is sent at startup.
+	pub interval: u64,
+	/// Seconds before a probe is given up on, counting every step from resolving the host to
+	/// the answer's status line.
+	pub timeout: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -185,6 +202,9 @@ pub struct ServerConfig {
 	/// Where to push per-user usage, and check users' quotas.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub stats_push: Option<StatsPushConfig>,
+	/// URL to fetch through the forwarding path every so often, to show its health in the stats.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub health_probe: Option<HealthProbeConfig>,
 
 	/// Whether to take the client address from `real_ip_header`, set by a proxy in front of the
 	/// server. Clients are limited and counted by this address.
@@ -454,6 +474,9 @@ pub async fn validate_config_cache() {
 	if let Some(push) = &CONFIG.server.stats_push {
 		push.validate().unwrap();
 	}
+	if let Some(probe) = &CONFIG.server.health_probe {
+		probe.validate().unwrap();
+	}
 	// constructs resolver
 	RESOLVER.clear_cache();
 }
@@ -521,6 +544,32 @@ impl StatsPushConfig {
 	}
 }
 
+impl Default for HealthProbeConfig {
+	fn default() -> Self {
+		Self {
+			url: String::new(),
+			interval: 60,
+			timeout: 10,
+		}
+	}
+}
+
+impl HealthProbeConfig {
+	#[doc(hidden)]
+	pub fn validate(&self) -> anyhow::Result<()> {
+		crate::push::parse_url(&self.url).context("invalid server.health_probe.url")?;
+		for (name, value) in [("interval", self.interval), ("timeout", self.timeout)] {
+			if value == 0 {
+				bail!("server.health_probe.{name} must be positive");
+			}
+		}
+		if self.timeout >= self.interval {
+			warn!("server.health_probe.timeout is not shorter than its interval; slow probes will delay the next ones");
+		}
+		Ok(())
+	}
+}
+
 impl Default for ServerConfig {
 	fn default() -> Self {
 		Self {
@@ -534,6 +583,7 @@ impl Default for ServerConfig {
 			stats_endpoint: None,
 			stats_endpoint_detailed: false,
 			stats_push: None,
+			health_probe: None,
 
 			use_real_ip_headers: false,
 			real_ip_header: RealIpHeader::default(),
@@ -868,5 +918,34 @@ on_check_error = "deny"
 		assert!(with_header(Some("secret"), "not a header")
 			.validate()
 			.is_err());
+	}
+
+	#[test]
+	fn health_probe_parses_and_validates() {
+		let config = Config::de(
+			r#"
+[server.health_probe]
+url = "https://www.example.com/generate_204"
+interval = 30
+"#,
+		)
+		.unwrap();
+		let probe = config.server.health_probe.as_ref().unwrap();
+		assert_eq!(probe.interval, 30);
+		assert_eq!(probe.timeout, 10);
+		probe.validate().unwrap();
+
+		let probe = |url: &str, interval, timeout| HealthProbeConfig {
+			url: url.into(),
+			interval,
+			timeout,
+		};
+		assert!(probe("http://127.0.0.1:8080/", 60, 10).validate().is_ok());
+		assert!(probe("", 60, 10).validate().is_err());
+		assert!(probe("ftp://host/", 60, 10).validate().is_err());
+		assert!(probe("http://host/", 0, 10).validate().is_err());
+		assert!(probe("http://host/", 60, 0).validate().is_err());
+
+		assert!(!Config::default().ser().unwrap().contains("health_probe"));
 	}
 }
