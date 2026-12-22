@@ -6,15 +6,19 @@
 use std::{
 	fs::read_to_string,
 	future::{pending, Future},
+	io::{self, ErrorKind},
 	net::IpAddr,
 	pin::Pin,
-	sync::LazyLock,
+	process::ExitCode,
+	sync::{LazyLock, Once},
 	time::Duration,
 };
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use config::{validate_config_cache, BindAddr, Cli, Config, RuntimeFlavor, StatsEndpoint};
+use config::{
+	validate_config_cache, BindAddr, Cli, Config, RuntimeFlavor, StatsEndpoint, VERSION_STRING,
+};
 use futures_util::{future::select_all, FutureExt, TryFutureExt};
 use handle::{handle_wisp, handle_wsproxy, wisp::wispnet::handle_wispnet};
 use hickory_resolver::{
@@ -24,6 +28,7 @@ use hickory_resolver::{
 };
 use listener::{PeerAddr, ServerListener, ServerStream};
 use log::{debug, error, info, trace, warn};
+use logging::RateLimit;
 use push::PushHandle;
 use route::{route_stats, RouteResult, Routed};
 use stats::generate_stats;
@@ -31,7 +36,7 @@ use tokio::{
 	runtime, select,
 	signal::unix::{signal, SignalKind},
 	sync::oneshot,
-	time::timeout,
+	time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -44,6 +49,8 @@ mod handle;
 mod limit;
 #[doc(hidden)]
 mod listener;
+#[doc(hidden)]
+mod logging;
 #[doc(hidden)]
 mod probe;
 #[doc(hidden)]
@@ -58,6 +65,8 @@ mod registry;
 mod route;
 #[doc(hidden)]
 mod stats;
+#[doc(hidden)]
+mod summary;
 #[doc(hidden)]
 mod task_set;
 #[doc(hidden)]
@@ -134,7 +143,7 @@ pub static RESOLVER: LazyLock<Resolver> = LazyLock::new(|| {
 		match TokioResolver::builder_tokio() {
 			Ok(builder) => Resolver::Hickory(builder.build().unwrap()),
 			Err(err) => {
-				warn!("unable to read system dns configuration. using system dns resolver with no caching {err:?}");
+				warn!("unable to read system dns configuration. using system dns resolver with no caching: {err:#}");
 				Resolver::System
 			}
 		}
@@ -169,11 +178,15 @@ static STOP_ACCEPTING: LazyLock<CancellationToken> = LazyLock::new(CancellationT
 #[global_allocator]
 static JEMALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// How long to wait before accepting again after failing to. The likely cause is having no file
+/// descriptors left, and trying again fails at once until some client disconnects.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
 #[doc(hidden)]
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
 	if CLI.default_config {
 		println!("{}", Config::default().ser()?);
-		return Ok(());
+		return Ok(ExitCode::SUCCESS);
 	}
 
 	env_logger::builder()
@@ -181,6 +194,17 @@ fn main() -> Result<()> {
 		.parse_default_env()
 		.init();
 
+	Ok(match run() {
+		Ok(()) => ExitCode::SUCCESS,
+		Err(err) => {
+			error!("exiting: {err:#}");
+			ExitCode::FAILURE
+		}
+	})
+}
+
+#[doc(hidden)]
+fn run() -> Result<()> {
 	let mut builder: runtime::Builder = match CONFIG.server.runtime {
 		RuntimeFlavor::SingleThread => runtime::Builder::new_current_thread(),
 		RuntimeFlavor::MultiThread => runtime::Builder::new_multi_thread(),
@@ -194,27 +218,29 @@ fn main() -> Result<()> {
 	builder.enable_all();
 	let rt = builder.build()?;
 
-	rt.block_on(async move {
-		tokio::spawn(async_main()).await??;
-		Ok(())
-	})
+	let res = rt.block_on(async move { tokio::spawn(async_main()).await? });
+	// a blocking task, such as a read of a file transport, may never finish
+	rt.shutdown_background();
+	res
 }
 
 #[doc(hidden)]
-async fn async_init() {
+async fn async_init() -> Result<()> {
 	#[cfg(feature = "tokio-console")]
 	console_subscriber::init();
 
-	validate_config_cache().await;
-
 	info!(
-		"listening on {:?} with runtime flavor {:?} and socket transport {:?}",
-		CONFIG.server.bind, CONFIG.server.runtime, CONFIG.server.transport
+		"starting epoxy-server {} ({VERSION_STRING})",
+		env!("CARGO_PKG_VERSION")
 	);
 
-	trace!("CLI: {:#?}", &*CLI);
-	trace!("CONFIG: {:#?}", &*CONFIG);
-	trace!("RESOLVER: {:?}", &*RESOLVER);
+	validate_config_cache().await?;
+
+	trace!("CLI: {:?}", *CLI);
+	// serialized, which leaves the secrets out
+	trace!("CONFIG: {:?}", CONFIG.ser());
+	trace!("RESOLVER: {:?}", *RESOLVER);
+	Ok(())
 }
 
 #[doc(hidden)]
@@ -223,7 +249,7 @@ fn threadpercore_main() -> Result<()> {
 		.enable_all()
 		.build()?;
 
-	rt.block_on(async_init());
+	rt.block_on(async_init())?;
 
 	let cores = std::thread::available_parallelism()?.get();
 
@@ -237,7 +263,7 @@ fn threadpercore_main() -> Result<()> {
 		) as Pin<Box<dyn Future<Output = Result<()>>>>);
 	}
 
-	rt.block_on(async move {
+	let res = rt.block_on(async move {
 		let push = spawn_aux()?;
 
 		threads.push(Box::pin(
@@ -248,7 +274,9 @@ fn threadpercore_main() -> Result<()> {
 		threads.push(Box::pin(shutdown(push).map(Ok)));
 
 		select_all(threads).await.0
-	})
+	});
+	rt.shutdown_background();
+	res
 }
 
 #[doc(hidden)]
@@ -274,7 +302,7 @@ fn threadpercore_init_thread<T: Send + 'static>(
 
 #[doc(hidden)]
 async fn async_main() -> Result<()> {
-	async_init().await;
+	async_init().await?;
 	let push = spawn_aux()?;
 	select! {
 		res = listen_wisp() => res,
@@ -285,39 +313,33 @@ async fn async_main() -> Result<()> {
 /// How the server was asked to shut down.
 #[doc(hidden)]
 enum Shutdown {
-	/// SIGTERM or SIGINT: push the last usage and exit.
+	/// SIGTERM or SIGINT: push the last usage, if it is pushed, and exit.
 	Now,
 	/// SIGUSR2: stop accepting, disconnect every client, then push the last usage and exit.
 	Graceful,
 }
 
-/// Resolves on SIGUSR2, or on SIGTERM or SIGINT if `catch_term`. Otherwise those two are left to
-/// kill the process.
+/// Resolves on SIGUSR2, SIGTERM or SIGINT.
 #[doc(hidden)]
-async fn shutdown_signal(catch_term: bool) -> Shutdown {
+async fn shutdown_signal() -> Shutdown {
 	let mut usr2 = signal(SignalKind::user_defined2()).unwrap();
-	let term = async {
-		if !catch_term {
-			return pending().await;
-		}
-		let mut term = signal(SignalKind::terminate()).unwrap();
-		let mut int = signal(SignalKind::interrupt()).unwrap();
-		select! {
-			_ = term.recv() => {},
-			_ = int.recv() => {},
-		}
-	};
+	let mut term = signal(SignalKind::terminate()).unwrap();
+	let mut int = signal(SignalKind::interrupt()).unwrap();
 	select! {
 		_ = usr2.recv() => Shutdown::Graceful,
-		() = term => Shutdown::Now,
+		_ = term.recv() => Shutdown::Now,
+		_ = int.recv() => Shutdown::Now,
 	}
 }
 
 /// Waits for a shutdown signal, then shuts down, short of exiting.
 #[doc(hidden)]
 async fn shutdown(push: Option<PushHandle>) {
-	match shutdown_signal(push.is_some()).await {
-		Shutdown::Now => info!("shutting down"),
+	match shutdown_signal().await {
+		Shutdown::Now => info!(
+			"shutting down with {} clients connected",
+			registry::connected()
+		),
 		Shutdown::Graceful => {
 			STOP_ACCEPTING.cancel();
 			let clients = registry::shut_down();
@@ -344,11 +366,12 @@ async fn shutdown(push: Option<PushHandle>) {
 	}
 }
 
-/// Starts the stats signal handler, and the separate stats listener, health probe and usage
-/// pusher, if configured.
+/// Starts the stats signal handler, the periodic summary, and the separate stats listener, health
+/// probe and usage pusher, if configured.
 #[doc(hidden)]
 fn spawn_aux() -> Result<Option<PushHandle>> {
 	tokio::spawn(listen_stats_cli());
+	summary::spawn();
 
 	if let Some(probe) = &CONFIG.server.health_probe {
 		probe::spawn(probe).context("failed to start the health probe")?;
@@ -362,7 +385,7 @@ fn spawn_aux() -> Result<Option<PushHandle>> {
 	{
 		tokio::spawn(async move {
 			if let Err(err) = listen_stats(bind_addr).await {
-				error!("stats server failed: {err:?}");
+				error!("stats server failed: {err:#}");
 			}
 		});
 	}
@@ -380,19 +403,19 @@ fn spawn_aux() -> Result<Option<PushHandle>> {
 async fn listen_stats_cli() {
 	let mut sig = signal(SignalKind::user_defined1()).unwrap();
 	while sig.recv().await.is_some() {
-		match generate_stats() {
-			Ok(stats) => info!("Stats:\n{stats}"),
-			Err(err) => error!("error while creating stats {err:?}"),
+		match generate_stats(false) {
+			Ok(stats) => info!("stats: {stats}"),
+			Err(err) => error!("error while creating stats: {err:#}"),
 		}
 	}
 }
 
 #[doc(hidden)]
 async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
-	info!("stats server listening on {bind_addr:?}");
 	let listener = ServerListener::new(&bind_addr)
 		.await
 		.with_context(|| format!("failed to bind to address {} for stats server", bind_addr.1))?;
+	info!("stats server listening on {bind_addr:?}");
 
 	accept_loop(listener, |stream, _| route_stats(stream)).await
 }
@@ -402,15 +425,38 @@ async fn listen_stats(bind_addr: BindAddr) -> Result<()> {
 /// has to keep running until the process exits.
 #[doc(hidden)]
 async fn listen_wisp() -> Result<()> {
+	// logged once, not for every thread in thread-per-core mode
+	static LISTENING: Once = Once::new();
+
 	let listener = ServerListener::new(&CONFIG.server.bind)
 		.await
 		.with_context(|| format!("failed to bind to address {}", CONFIG.server.bind.1))?;
+
+	LISTENING.call_once(|| {
+		info!(
+			"listening on {:?} with runtime flavor {:?} and socket transport {:?}",
+			CONFIG.server.bind, CONFIG.server.runtime, CONFIG.server.transport
+		);
+	});
 
 	select! {
 		res = accept_loop(listener, serve_client) => return res,
 		() = STOP_ACCEPTING.cancelled() => {},
 	}
 	pending().await
+}
+
+/// Whether accepting failed because of the client, and not the listener.
+#[doc(hidden)]
+fn is_client_gone(err: &anyhow::Error) -> bool {
+	err.downcast_ref::<io::Error>().is_some_and(|x| {
+		matches!(
+			x.kind(),
+			ErrorKind::ConnectionAborted
+				| ErrorKind::ConnectionReset
+				| ErrorKind::ConnectionRefused
+		)
+	})
 }
 
 /// Accepts forever, running `handler` (after any TLS handshake) in its own task per connection.
@@ -420,11 +466,20 @@ where
 	F: Fn(ServerStream, PeerAddr) -> Fut + Clone + Send + 'static,
 	Fut: Future<Output = Result<()>> + Send + 'static,
 {
+	static LIMIT: RateLimit = RateLimit::new(Duration::from_secs(10));
+
 	loop {
 		let incoming = match listener.accept().await {
 			Ok(incoming) => incoming,
+			Err(err) if is_client_gone(&err) => {
+				debug!("client disconnected before it was accepted: {err:#}");
+				continue;
+			}
 			Err(err) => {
-				error!("error while accepting client: {err:?}");
+				if let Some(held) = LIMIT.pass() {
+					error!("error while accepting clients: {err:#}{held}");
+				}
+				sleep(ACCEPT_BACKOFF).await;
 				continue;
 			}
 		};
@@ -437,7 +492,9 @@ where
 				handler(stream, peer).await
 			};
 			if let Err(err) = res.await {
-				error!("error while serving client {peer}: {err:?}");
+				// anything that finds the port gets here: scanners, health checks, plain
+				// HTTP to a TLS port
+				debug!("error while serving connection from {peer}: {err:#}");
 			}
 		});
 	}
@@ -459,9 +516,17 @@ async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
 		client.kind
 	);
 
-	match routed {
-		Routed::Wisp { transport, v2 } => Box::pin(handle_wisp(transport, v2, client)).await,
-		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, client)).await,
-		Routed::WsProxy { ws, path, udp } => Box::pin(handle_wsproxy(ws, client, path, udp)).await,
+	let res = match routed {
+		Routed::Wisp { transport, v2 } => {
+			Box::pin(handle_wisp(transport, v2, client.clone())).await
+		}
+		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, client.clone())).await,
+		Routed::WsProxy { ws, path, udp } => {
+			Box::pin(handle_wsproxy(ws, client.clone(), path, udp)).await
+		}
+	};
+	if let Err(err) = res {
+		logging::handshake_failed(&client, &err);
 	}
+	Ok(())
 }

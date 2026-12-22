@@ -7,6 +7,7 @@ use std::{
 	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 	str::FromStr,
 	sync::Arc,
+	time::Duration,
 };
 
 use anyhow::Context;
@@ -16,14 +17,14 @@ use fast_socks5::{
 	util::target_addr::TargetAddr,
 	Socks5Command,
 };
-use log::debug;
+use log::{trace, warn};
 use tokio::net::{TcpStream, UdpSocket};
 use wisp_mux::{
 	packet::{ConnectPacket, StreamType},
 	stream::MuxStream,
 };
 
-use crate::{handle::wisp::wispnet, registry::ClientEntry, CONFIG, RESOLVER};
+use crate::{handle::wisp::wispnet, logging::RateLimit, registry::ClientEntry, CONFIG, RESOLVER};
 
 /// Why a connect request could not be served.
 #[derive(Debug)]
@@ -44,7 +45,7 @@ impl fmt::Display for ConnectError {
 			Self::Blocked => write!(f, "destination is blocked"),
 			Self::Invalid => write!(f, "invalid destination"),
 			Self::Unreachable => write!(f, "destination did not resolve to any addresses"),
-			Self::Failed(err) => write!(f, "failed to connect: {err:?}"),
+			Self::Failed(err) => write!(f, "failed to connect: {err:#}"),
 		}
 	}
 }
@@ -130,7 +131,7 @@ fn wispnet_server(packet: &ConnectPacket) -> Result<Option<u32>, ConnectError> {
 /// Applies policy, resolves, and connects.
 pub async fn connect(packet: ConnectPacket) -> Result<Upstream, ConnectError> {
 	if let Some(server) = wispnet_server(&packet)? {
-		debug!("routing {packet:?} through wispnet");
+		trace!("routing {packet:?} through wispnet");
 		return wispnet::route_wispnet(server, packet).await;
 	}
 
@@ -181,8 +182,21 @@ pub enum TcpStep {
 	Socks5Request,
 }
 
+/// Warns that the SOCKS5 proxy itself is failing, and so every stream, not just one destination.
+fn warn_socks5(err: &anyhow::Error) {
+	static LIMIT: RateLimit = RateLimit::new(Duration::from_secs(60));
+	if let Some(held) = LIMIT.pass() {
+		warn!("the socks5 proxy is failing: {err:#}{held}");
+	}
+}
+
 async fn connect_tcp(target: SocketAddr) -> anyhow::Result<TcpStream> {
-	connect_tcp_via(target, CONFIG.stream.socks5_server(), |_| {}).await
+	let mut last = TcpStep::Connect;
+	let res = connect_tcp_via(target, CONFIG.stream.socks5_server(), |step| last = step).await;
+	if let (Err(err), TcpStep::Socks5Connect | TcpStep::Socks5Handshake) = (&res, last) {
+		warn_socks5(err);
+	}
+	res
 }
 
 /// Connects to `target`, through the SOCKS5 proxy `socks5` if there is one, calling `step` as each
@@ -238,10 +252,13 @@ async fn connect_udp(target: SocketAddr) -> anyhow::Result<UdpUpstream> {
 	if let Some(socks5) = CONFIG.stream.socks5_server() {
 		let backing = TcpStream::connect(socks5)
 			.await
-			.with_context(|| format!("failed to connect to socks5 {socks5}"))?;
+			.with_context(|| format!("failed to connect to socks5 {socks5}"))
+			.inspect_err(warn_socks5)?;
 		let socket = Socks5Datagram::bind(backing, unspecified(socks5.is_ipv4()))
 			.await
-			.with_context(|| format!("failed to connect to {target} over socks5 {socks5}"))?;
+			.with_context(|| format!("failed to set up udp over socks5 {socks5}"))
+			// no target is involved yet, so this is the proxy failing as well
+			.inspect_err(warn_socks5)?;
 		Ok(UdpUpstream::Socks5(socket, TargetAddr::Ip(target)))
 	} else {
 		let socket = UdpSocket::bind(unspecified(target.is_ipv4())).await?;

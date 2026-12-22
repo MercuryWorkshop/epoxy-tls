@@ -17,9 +17,34 @@ You can optionally add the environment variable `RUSTFLAGS="-C target-cpu=native
 The defaults can be printed with the command line option `--default-config` and the configuration file format can be changed from the default of TOML with the command line option `--format`. Documentation for the available configuration options is in [`src/config.rs`](src/config.rs).
 
 ## Signals
-- `SIGUSR1` logs the server's stats.
+- `SIGUSR1` logs the server's stats, as one line of JSON at `info` level.
 - `SIGUSR2` shuts down gracefully: the server stops accepting connections, disconnects every client (wisp connections are closed with reason `0x02`, wsproxy websockets with code 1001), waits up to `server.graceful_shutdown_timeout` seconds for them to finish closing, pushes the last usage if `[server.stats_push]` is set, and exits.
 - `SIGTERM` and `SIGINT` exit right away. With `[server.stats_push]` set, the last usage is pushed first.
+
+## Logging
+Logs go to stderr, one line each. The level is `server.log_level` (`info` by default), and the `RUST_LOG` environment variable [overrides it](https://docs.rs/env_logger/latest/env_logger/#enabling-logging), also for single targets.
+
+- `error`: something is broken or usage was lost.
+- `warn`: something is failing that the server retries or works around, or the config looks wrong.
+- `info`: startup and shutdown, wisp and wispnet clients connecting and disconnecting, failed handshakes (including wrong credentials), blocked users, and a summary every minute. Meant for production.
+- `debug`: also every stream, and connections that never became a client (port scanners, health checks).
+- `trace`: also every request. Credentials are left out, but destinations are not.
+
+What a line is about follows as `key=value` fields, with text quoted:
+```
+wisp client connected: client=<uuid> user="user:alice" ip=203.0.113.7 extensions=[1, 2] downgraded=false
+wisp client disconnected: client=<uuid> user="user:alice" ip=203.0.113.7 secs=310 streams=42 up=18211 down=990124 reason="closed"
+summary: clients=12 streams=87 new_clients=3 new_streams=140 failed_streams=2 blocked_streams=0 up=52311 down=8812345
+```
+In the summary, `clients` and `streams` are how many are open, and the rest is since the last summary. It is logged even when nothing happens; `RUST_LOG=epoxy_server::summary=off` turns it off.
+
+### Streams
+Each stream (and so each wsproxy client) is logged once, when it ends or fails to connect, to the target `access` at `debug` level:
+```
+stream closed: stream=<uuid> client=<uuid> user="user:alice" ip=203.0.113.7 type=tcp requested="example.com:443" resolved="93.184.215.14:443" secs=12 up=517 down=4210 reason="closed"
+stream failed: client=<uuid> user="user:alice" ip=203.0.113.7 type=tcp requested="example.com:81" reason="destination is blocked"
+```
+`RUST_LOG=access=debug` turns this on by itself. It records what every user connects to, so mind who can read it and how long it is kept.
 
 ## Status
 The stats (from `server.stats_endpoint`, or logged on `SIGUSR1`) start with a `status` section:

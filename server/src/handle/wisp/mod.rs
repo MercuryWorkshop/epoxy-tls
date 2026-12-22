@@ -3,12 +3,15 @@ pub mod twisp;
 pub mod utils;
 pub mod wispnet;
 
-use std::sync::Arc;
+use std::{
+	sync::{Arc, OnceLock},
+	time::Duration,
+};
 
 use anyhow::Context;
 use event_listener::Event;
 use futures_util::{FutureExt, Sink, SinkExt, Stream, TryStreamExt};
-use log::{debug, trace};
+use log::{error, trace};
 use tokio::select;
 use wisp_mux::{
 	extensions::{password::PasswordProtocolExtension, ProtocolExtensionListExt},
@@ -19,8 +22,10 @@ use wisp_mux::{
 
 use crate::{
 	forward::{forward, ForwardEnd, Frontend},
+	logging::{self, RateLimit},
 	quota,
 	registry::{ClientEntry, Kick},
+	stats::format_packet,
 	task_set::TaskSet,
 	transport::WispTransport,
 	upstream::{self, ConnectError},
@@ -91,10 +96,10 @@ impl Frontend for WispFrontend {
 		)
 	}
 
-	async fn finish(mut self, end: ForwardEnd) {
+	async fn finish(mut self, end: &ForwardEnd) {
 		let reason = match end {
 			ForwardEnd::Done => CloseReason::Voluntary,
-			ForwardEnd::Closed(reason) => reason,
+			ForwardEnd::Closed(reason) => *reason,
 			ForwardEnd::Failed(_) => CloseReason::Unexpected,
 			ForwardEnd::Kicked(kick) => kick.close_reason(),
 		};
@@ -109,14 +114,19 @@ async fn serve_mux_stream(ctx: Arc<WispCtx>, connect: ConnectPacket, mut stream:
 	let upstream = match upstream::connect(connect).await {
 		Ok(upstream) => upstream,
 		Err(err) => {
-			debug!("failed to connect stream for client {}: {err}", client.id);
+			logging::stream_failed(
+				client,
+				requested.stream_type,
+				&format_packet(&requested),
+				&err,
+			);
 			let _ = stream.close(err.close_reason()).await;
 			return;
 		}
 	};
 
 	let handle = client.open_stream(requested, &upstream);
-	debug!(
+	trace!(
 		"new stream {} for client {}: {:?} {:?}",
 		handle.id(),
 		client.id,
@@ -127,23 +137,17 @@ async fn serve_mux_stream(ctx: Arc<WispCtx>, connect: ConnectPacket, mut stream:
 	let work = async {
 		match upstream.kind {
 			#[cfg(feature = "twisp")]
-			upstream::UpstreamKind::Pty(child, pty) => {
-				twisp::serve(stream, child, pty, &ctx.twisp, &handle).await;
-			}
+			upstream::UpstreamKind::Pty(child, pty) => twisp::serve(stream, child, pty, &ctx.twisp, &handle)
+				.await
+				.into(),
 			kind => forward(kind, WispFrontend::new(stream), &handle).await,
 		}
 	};
 
 	select! {
-		() = work => {},
-		() = ctx.shutdown.listen() => {},
+		end = work => logging::stream_closed(&handle, &end),
+		() = ctx.shutdown.listen() => logging::stream_closed(&handle, &"client disconnected"),
 	}
-
-	debug!(
-		"stream {} disconnected for client {}",
-		handle.id(),
-		client.id
-	);
 }
 
 /// The authenticated password-extension user, if any. Invalid credentials fail the handshake.
@@ -166,7 +170,17 @@ pub async fn handle_wisp(
 	is_v2: bool,
 	client: Arc<ClientEntry>,
 ) -> anyhow::Result<()> {
-	let (extensions, required) = CONFIG.wisp.to_opts().await?;
+	let (extensions, required) = match CONFIG.wisp.to_opts().await {
+		Ok(opts) => opts,
+		// not the client's fault, unlike the errors this returns
+		Err(err) => {
+			static LIMIT: RateLimit = RateLimit::new(Duration::from_secs(10));
+			if let Some(held) = LIMIT.pass() {
+				error!("failed to set up the wisp extensions, turning clients away: {err:#}{held}");
+			}
+			return Ok(());
+		}
+	};
 	#[cfg(feature = "twisp")]
 	let twisp_map = twisp::new_map();
 	#[cfg(feature = "twisp")]
@@ -184,15 +198,17 @@ pub async fn handle_wisp(
 	client.attach_user(password_user(&mux));
 	let id = client.id;
 
-	debug!(
-		"new wisp client {id} (user {:?}) connected with extensions {:?}, downgraded {:?}",
-		client.user().map(|x| x.id.to_string()),
-		mux.get_extension_ids(),
-		mux.was_downgraded()
+	logging::client_connected(
+		&client,
+		format_args!(
+			"extensions={:?} downgraded={}",
+			mux.get_extension_ids(),
+			mux.was_downgraded()
+		),
 	);
 
 	let ctx = Arc::new(WispCtx {
-		client,
+		client: client.clone(),
 		shutdown: Event::new(),
 		#[cfg(feature = "twisp")]
 		twisp: twisp_map,
@@ -200,7 +216,11 @@ pub async fn handle_wisp(
 
 	// the multiplexor and every stream run in this task: see `TaskSet`
 	let mut set = TaskSet::new();
-	set.spawn(fut.map(move |x| debug!("wisp client {id} multiplexor result {x:?}")));
+	let result = Arc::new(OnceLock::new());
+	let mux_result = result.clone();
+	set.spawn(fut.map(move |x| {
+		let _ = mux_result.set(x);
+	}));
 
 	let spawner = set.spawner();
 	set.spawn(async move {
@@ -221,10 +241,8 @@ pub async fn handle_wisp(
 
 		if kicked {
 			let kick = ctx.client.kick_reason();
-			debug!("kicking wisp client {id}: {kick}");
 			let _ = mux.close_with_reason(kick.close_reason()).await;
 		} else {
-			debug!("shutting down wisp client {id}");
 			let _ = mux.close().await;
 		}
 		ctx.shutdown.notify(usize::MAX);
@@ -234,7 +252,15 @@ pub async fn handle_wisp(
 
 	set.run().await;
 
-	debug!("wisp client {id} disconnected");
+	let reason = if client.is_kicked() {
+		format!("kicked: {}", client.kick_reason())
+	} else {
+		match result.get() {
+			Some(Err(err)) => err.to_string(),
+			Some(Ok(())) | None => "closed".to_string(),
+		}
+	};
+	logging::client_disconnected(&client, &reason);
 
 	Ok(())
 }

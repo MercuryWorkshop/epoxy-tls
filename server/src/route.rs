@@ -10,11 +10,15 @@ use bytes::Bytes;
 use futures_util::future::Either;
 use http_body_util::Full;
 use hyper::{
-	body::Incoming, header::SEC_WEBSOCKET_PROTOCOL, server::conn::http1::Builder,
-	service::service_fn, upgrade::OnUpgrade, HeaderMap, Request, Response, StatusCode,
+	body::Incoming,
+	header::{HeaderName, SEC_WEBSOCKET_PROTOCOL},
+	server::conn::http1::Builder,
+	service::service_fn,
+	upgrade::OnUpgrade,
+	HeaderMap, Request, Response, StatusCode,
 };
 use hyper_util::rt::TokioIo;
-use log::{debug, error, trace};
+use log::{error, trace};
 
 use crate::{
 	config::{RealIpHeader, SocketTransport, StatsEndpoint},
@@ -155,11 +159,16 @@ fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Response<B
 			return send_stats();
 		}
 
-		debug!("sent non_ws_response to http client");
+		trace!("sent non_ws_response to http client");
 		return non_ws_resp();
 	}
 
-	trace!("received request {req:?}");
+	trace!(
+		"received request {} {:?} with headers {:?}",
+		req.method(),
+		req.uri(),
+		header_names(req.headers())
+	);
 
 	let path = req.uri().path();
 	let query = req.uri().query().unwrap_or_default();
@@ -176,7 +185,7 @@ fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Response<B
 			udp: query == "udp",
 		}
 	} else {
-		debug!("sent non_ws_response to http client");
+		trace!("sent non_ws_response to http client");
 		return non_ws_resp();
 	};
 
@@ -204,6 +213,12 @@ fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Response<B
 	});
 
 	Ok(resp)
+}
+
+/// The names of the headers alone, for logs: the values can be credentials. (The `Debug` of
+/// `HeaderMap::keys` has the values too.)
+fn header_names(headers: &HeaderMap) -> Vec<&str> {
+	headers.keys().map(HeaderName::as_str).collect()
 }
 
 fn parse_ip(value: &str) -> Option<IpAddr> {
@@ -250,15 +265,15 @@ fn non_ws_resp() -> anyhow::Result<Response<Body>> {
 }
 
 fn send_stats() -> anyhow::Result<Response<Body>> {
-	match generate_stats() {
+	match generate_stats(true) {
 		Ok(x) => {
-			debug!("sent server stats to http client");
+			trace!("sent server stats to http client");
 			Ok(Response::builder()
 				.status(StatusCode::OK)
 				.body(Body::new(x.into()))?)
 		}
 		Err(x) => {
-			error!("failed to send stats to http client: {x:?}");
+			error!("failed to send stats to http client: {x:#}");
 			Ok(Response::builder()
 				.status(StatusCode::INTERNAL_SERVER_ERROR)
 				.body(Body::new(x.to_string().into()))?)
@@ -291,6 +306,15 @@ mod tests {
 
 	const XFF: RealIpHeader = RealIpHeader::XForwardedFor;
 	const XRI: RealIpHeader = RealIpHeader::XRealIp;
+
+	#[test]
+	fn header_values_are_not_logged() {
+		let h = headers(&[("authorization", "Bearer secret"), ("host", "x")]);
+		assert_eq!(
+			format!("{:?}", header_names(&h)),
+			r#"["authorization", "host"]"#
+		);
+	}
 
 	#[test]
 	fn real_ip_hops() {

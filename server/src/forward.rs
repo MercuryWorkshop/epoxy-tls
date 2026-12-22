@@ -2,6 +2,7 @@
 
 use std::{
 	collections::VecDeque,
+	fmt,
 	future::{poll_fn, Future},
 	io::{self, ErrorKind, IoSlice},
 	pin::{pin, Pin},
@@ -35,6 +36,17 @@ pub enum ForwardEnd {
 	Kicked(Kick),
 }
 
+impl fmt::Display for ForwardEnd {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Done => f.write_str("closed"),
+			Self::Closed(reason) => write!(f, "closed by the wispnet server: {reason}"),
+			Self::Failed(err) => write!(f, "{err:#}"),
+			Self::Kicked(kick) => write!(f, "kicked: {kick}"),
+		}
+	}
+}
+
 impl<E: Into<anyhow::Error>> From<Result<(), E>> for ForwardEnd {
 	fn from(res: Result<(), E>) -> Self {
 		match res {
@@ -61,18 +73,18 @@ pub trait Frontend: Send {
 	);
 
 	/// Closes the client side, reporting how forwarding ended.
-	fn finish(self, end: ForwardEnd) -> impl Future<Output = ()> + Send;
+	fn finish(self, end: &ForwardEnd) -> impl Future<Output = ()> + Send;
 }
 
 /// Forwards until either side ends, counting and limiting through the stream's lanes, then
-/// closes the frontend.
+/// closes the frontend. Returns how it ended.
 // these are not async themselves, so their futures are not nested in another that holds the
 // same arguments
 pub fn forward<'a, F: Frontend + 'a>(
 	kind: UpstreamKind,
 	frontend: F,
 	stream: &'a StreamHandle,
-) -> impl Future<Output = ()> + Send + 'a {
+) -> impl Future<Output = ForwardEnd> + Send + 'a {
 	forward_until(kind, frontend, || (stream.lanes(), std::future::pending()))
 }
 
@@ -82,7 +94,7 @@ pub fn forward_until_kicked<'a, F: Frontend + 'a>(
 	kind: UpstreamKind,
 	frontend: F,
 	stream: &'a StreamHandle,
-) -> impl Future<Output = ()> + Send + 'a {
+) -> impl Future<Output = ForwardEnd> + Send + 'a {
 	forward_until(kind, frontend, || (stream.lanes(), stream.kicked()))
 }
 
@@ -92,7 +104,7 @@ async fn forward_until<F: Frontend, K: Future<Output = Kick>>(
 	kind: UpstreamKind,
 	mut frontend: F,
 	setup: impl FnOnce() -> ((Lane, Lane), K),
-) {
+) -> ForwardEnd {
 	let ((up, down), kicked) = setup();
 	let mut kicked = pin!(kicked);
 	// raced in each arm rather than around the match, which would hold `kind` twice
@@ -122,7 +134,8 @@ async fn forward_until<F: Frontend, K: Future<Output = Kick>>(
 		UpstreamKind::Pty(..) => ForwardEnd::Failed(anyhow::anyhow!("twisp is only supported over wisp")),
 	};
 
-	frontend.finish(end).await;
+	frontend.finish(&end).await;
+	end
 }
 
 /// The stream settings a TCP forward goes by.
@@ -485,7 +498,7 @@ mod tests {
 			)
 		}
 
-		async fn finish(self, _: ForwardEnd) {}
+		async fn finish(self, _: &ForwardEnd) {}
 	}
 
 	fn lanes() -> (Arc<StreamEntry>, Lane, Lane) {
@@ -664,14 +677,8 @@ mod tests {
 			self.0.messages()
 		}
 
-		async fn finish(mut self, end: ForwardEnd) {
-			let end = match end {
-				ForwardEnd::Kicked(reason) => format!("kicked: {reason}"),
-				ForwardEnd::Done => "done".into(),
-				ForwardEnd::Closed(_) => "closed".into(),
-				ForwardEnd::Failed(err) => format!("failed: {err}"),
-			};
-			let _ = self.1.take().unwrap().send(end);
+		async fn finish(mut self, end: &ForwardEnd) {
+			let _ = self.1.take().unwrap().send(end.to_string());
 		}
 	}
 
@@ -693,7 +700,7 @@ mod tests {
 
 		kick_tx.send(Kick::Blocked("over quota".into())).unwrap();
 		assert_eq!(end_rx.await.unwrap(), "kicked: over quota");
-		forwarding.await.unwrap();
+		assert!(matches!(forwarding.await.unwrap(), ForwardEnd::Kicked(_)));
 		// the upstream is closed too
 		let mut rest = Vec::new();
 		far.read_to_end(&mut rest).await.unwrap();

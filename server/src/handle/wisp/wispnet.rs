@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::SinkExt;
-use log::debug;
 use tokio::{select, sync::Mutex};
 use wisp_mux::{
 	extensions::{
@@ -22,7 +21,7 @@ use wisp_mux::{
 };
 
 use crate::{
-	quota,
+	logging, quota,
 	registry::ClientEntry,
 	transport::WispTransport,
 	upstream::{ConnectError, Upstream, UpstreamKind},
@@ -178,6 +177,10 @@ pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> 
 		.context("failed to find wispnet extension")?
 		.1;
 
+	logging::client_connected(
+		&client,
+		format_args!("server={net_id} private={is_private}"),
+	);
 	WISPNET_SERVERS.lock().await.insert(
 		net_id,
 		WispnetClient {
@@ -191,7 +194,6 @@ pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> 
 	let ret = select! {
 		ret = &mut fut => ret,
 		kick = client.kicked() => {
-			debug!("kicking wispnet client {}: {kick}", client.id);
 			let server = WISPNET_SERVERS.lock().await.remove(&net_id);
 			// the multiplexor has to keep running to send the close
 			let close = async {
@@ -202,9 +204,14 @@ pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> 
 			tokio::join!(close, &mut fut).1
 		}
 	};
-	debug!("wispnet client {} multiplexor result {ret:?}", client.id);
-
 	WISPNET_SERVERS.lock().await.remove(&net_id);
+
+	let reason = if client.is_kicked() {
+		format!("kicked: {}", client.kick_reason())
+	} else {
+		ret.map_or_else(|err| err.to_string(), |()| "closed".to_string())
+	};
+	logging::client_disconnected(&client, &reason);
 
 	Ok(())
 }

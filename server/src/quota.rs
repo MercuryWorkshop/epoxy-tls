@@ -18,6 +18,7 @@ use tokio::{
 
 use crate::{
 	config::{CheckErrorPolicy, StatsPushConfig},
+	logging,
 	push::wire::{CheckResponse, Disconnect},
 	registry::{self, ClientEntry, Kick, DEFAULT_KICK_REASON},
 	user::UserId,
@@ -137,10 +138,7 @@ impl Quota {
 		match &cell.get_or_init(|| self.query(id)).await.verdict {
 			Verdict::Allowed => Ok(()),
 			Verdict::Blocked(reason) => {
-				debug!(
-					"turning away client {} of blocked user {id}: {reason}",
-					client.id
-				);
+				logging::client_blocked(client, reason);
 				client.kick(Kick::Blocked(reason.clone()));
 				Err(reason.clone())
 			}
@@ -178,7 +176,7 @@ impl Quota {
 				ttl(cache_secs, self.settings.blocked_cache),
 			),
 			Err(err) => {
-				warn!("quota check for user {id} failed: {err:?}");
+				warn!("quota check for user {id} failed: {err:#}");
 				let verdict = match self.settings.on_error {
 					CheckErrorPolicy::Allow => Verdict::Allowed,
 					CheckErrorPolicy::Deny => Verdict::Blocked(CHECK_FAILED_REASON.into()),

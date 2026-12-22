@@ -193,7 +193,7 @@ impl<D: Deliver> State<D> {
 				}
 				Delivery::Retry(err) => {
 					warn!(
-						"failed to push usage batch {} (seq {}), trying again next interval: {err:?}",
+						"failed to push usage batch {} (seq {}), trying again next interval: {err:#}",
 						batch.id, batch.seq
 					);
 					break;
@@ -244,7 +244,13 @@ async fn run<D: Deliver>(
 					state.push().await;
 				};
 				if timeout(shutdown_timeout, last).await.is_err() || state.inflight.is_some() {
-					warn!("could not push the last usage before shutting down");
+					error!(
+						"could not push the last usage before shutting down; it is lost{}",
+						state.inflight.as_ref().map_or_else(String::new, |batch| format!(
+							" (batch {}, seq {}: {} bytes up, {} bytes down)",
+							batch.id, batch.seq, batch.totals.0, batch.totals.1
+						))
+					);
 				}
 				if let Some(done) = done {
 					let _ = done.send(());

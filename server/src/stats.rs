@@ -9,7 +9,7 @@ use crate::{
 	CONFIG, STOP_ACCEPTING,
 };
 
-fn format_stream_type(stream_type: StreamType) -> &'static str {
+pub fn format_stream_type(stream_type: StreamType) -> &'static str {
 	match stream_type {
 		StreamType::Tcp => "tcp",
 		StreamType::Udp => "udp",
@@ -19,7 +19,7 @@ fn format_stream_type(stream_type: StreamType) -> &'static str {
 	}
 }
 
-fn format_packet(packet: &ConnectPacket) -> String {
+pub fn format_packet(packet: &ConnectPacket) -> String {
 	format!("{}:{}", packet.host, packet.port)
 }
 
@@ -136,7 +136,8 @@ struct ServerStats {
 	detailed: Option<DetailedServerStats>,
 }
 
-pub fn generate_stats() -> anyhow::Result<String> {
+/// The stats as JSON, over several lines if `pretty`.
+pub fn generate_stats(pretty: bool) -> anyhow::Result<String> {
 	use tikv_jemalloc_ctl::stats::{active, allocated, mapped, metadata, resident, retained};
 	tikv_jemalloc_ctl::epoch::advance()?;
 
@@ -192,5 +193,9 @@ pub fn generate_stats() -> anyhow::Result<String> {
 		detailed,
 	};
 
-	Ok(serde_json::to_string_pretty(&stats)?)
+	Ok(if pretty {
+		serde_json::to_string_pretty(&stats)?
+	} else {
+		serde_json::to_string(&stats)?
+	})
 }

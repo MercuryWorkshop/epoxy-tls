@@ -126,14 +126,15 @@ pub fn new_ext(map: TwispMap) -> AnyProtocolExtensionBuilder {
 	TWispServerProtocolExtensionBuilder(map).into()
 }
 
-/// Runs a twisp process for a mux stream until either side ends, then closes the stream.
+/// Runs a twisp process for a mux stream until either side ends, then closes the stream. Returns
+/// how it ended.
 pub async fn serve(
 	stream: MuxStream,
 	mut cmd: Child,
 	mut pty: Pty,
 	map: &TwispMap,
 	handle: &StreamHandle,
-) {
+) -> std::io::Result<()> {
 	let id = stream.get_stream_id();
 	let mut closer = stream.get_close_handle();
 	let (up, down) = handle.lanes();
@@ -162,4 +163,5 @@ pub async fn serve(
 		CloseReason::Unexpected
 	};
 	let _ = closer.close(reason).await;
+	ret
 }

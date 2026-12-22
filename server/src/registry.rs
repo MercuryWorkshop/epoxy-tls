@@ -20,6 +20,7 @@ use wisp_mux::packet::ConnectPacket;
 use crate::{
 	limit::{Dir, Lane},
 	listener::PeerAddr,
+	summary,
 	upstream::{Upstream, UpstreamKind},
 	user::{self, UserHandle, UserId},
 	CONFIG,
@@ -100,6 +101,8 @@ pub struct ClientEntry {
 	streams: Mutex<HashMap<Uuid, Arc<StreamEntry>>>,
 	/// Streams other clients opened through this client's wispnet server.
 	relayed: Mutex<HashMap<Uuid, Arc<StreamEntry>>>,
+	/// How many streams this client has opened.
+	opened: AtomicU64,
 	/// Traffic of this client's finished streams.
 	closed: Traffic,
 	/// Cancelled to disconnect the client; its handler closes it with `kick_reason`.
@@ -148,6 +151,7 @@ pub fn register_client(kind: ClientKind, peer: PeerAddr, real_ip: Option<IpAddr>
 		user: OnceLock::new(),
 		streams: Mutex::default(),
 		relayed: Mutex::default(),
+		opened: AtomicU64::new(0),
 		closed: Traffic::default(),
 		kick: CancellationToken::new(),
 		kick_reason: OnceLock::new(),
@@ -157,6 +161,8 @@ pub fn register_client(kind: ClientKind, peer: PeerAddr, real_ip: Option<IpAddr>
 		entry.kick(Kick::Shutdown);
 	}
 	clients.insert(entry.id, entry.clone());
+	drop(clients);
+	summary::count_client();
 	ClientGuard(entry)
 }
 
@@ -283,6 +289,8 @@ impl ClientEntry {
 		});
 
 		lock(&self.streams).insert(id, entry.clone());
+		self.opened.fetch_add(1, Relaxed);
+		summary::count_stream();
 		let relay = match &upstream.kind {
 			UpstreamKind::Wispnet { server, .. } => {
 				lock(&server.relayed).insert(id, entry.clone());
@@ -309,6 +317,16 @@ impl ClientEntry {
 			down += d;
 		}
 		(up, down)
+	}
+
+	/// How many streams this client has opened, including finished ones.
+	pub fn opened(&self) -> u64 {
+		self.opened.load(Relaxed)
+	}
+
+	/// How many streams this client has open.
+	pub fn stream_count(&self) -> usize {
+		lock(&self.streams).len()
 	}
 
 	pub fn streams(&self) -> Vec<(Uuid, Arc<StreamEntry>)> {
@@ -384,6 +402,11 @@ impl StreamHandle {
 				limits.and_then(|x| x.down.clone()),
 			),
 		)
+	}
+
+	/// The client that opened the stream.
+	pub fn owner(&self) -> &ClientEntry {
+		&self.owner
 	}
 
 	pub fn entry(&self) -> &Arc<StreamEntry> {

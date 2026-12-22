@@ -7,12 +7,12 @@ use std::{
 	time::Duration,
 };
 
-use anyhow::{bail, Context};
+use anyhow::{bail, ensure, Context};
 use cfg_if::cfg_if;
 use clap::{Parser, ValueEnum};
 use log::{warn, LevelFilter};
 use regex::RegexSet;
-use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 use wisp_mux::{
 	extensions::{
 		cert::{CertAuthProtocolExtension, CertAuthProtocolExtensionBuilder},
@@ -230,7 +230,8 @@ pub struct ServerConfig {
 	/// usage push and exit.
 	pub graceful_shutdown_timeout: u64,
 
-	/// Server log level.
+	/// Server log level. See the README for what is logged at each, and for the log of every
+	/// stream.
 	pub log_level: LevelFilter,
 	/// Runtime type.
 	pub runtime: RuntimeFlavor,
@@ -277,6 +278,15 @@ fn de_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D
 	})
 }
 
+/// The users without their passwords, since the config is shown in the stats and logs.
+#[doc(hidden)]
+fn ser_users<S: Serializer>(
+	users: &HashMap<String, String>,
+	serializer: S,
+) -> Result<S::Ok, S::Error> {
+	serializer.collect_map(users.keys().map(|user| (user, "<redacted>")))
+}
+
 #[doc(hidden)]
 fn default_motd() -> String {
 	format!("epoxy_server ({VERSION_STRING})")
@@ -316,8 +326,12 @@ pub struct WispConfig {
 	#[serde(deserialize_with = "de_limit", skip_serializing_if = "Option::is_none")]
 	pub write_limit: Option<u64>,
 
-	#[serde(skip_serializing_if = "HashMap::is_empty")]
-	/// Wisp version 2 password authentication extension username/passwords.
+	#[serde(
+		skip_serializing_if = "HashMap::is_empty",
+		serialize_with = "ser_users"
+	)]
+	/// Wisp version 2 password authentication extension username/passwords. The passwords are
+	/// left out of the stats.
 	pub password_extension_users: HashMap<String, String>,
 	pub password_extension_required: bool,
 	#[serde(skip_serializing_if = "Vec::is_empty")]
@@ -458,27 +472,29 @@ static CONFIG_CACHE: LazyLock<ConfigCache> = LazyLock::new(|| ConfigCache {
 });
 
 #[doc(hidden)]
-pub async fn validate_config_cache() {
+pub async fn validate_config_cache() -> anyhow::Result<()> {
 	// constructs regexes
 	let _ = CONFIG_CACHE.allowed_ports;
 	// validates wisp config
-	CONFIG.wisp.to_opts().await.unwrap();
-	assert!(
+	CONFIG.wisp.to_opts().await.context("invalid wisp config")?;
+	CONFIG.wisp.warn_missing_auth();
+	ensure!(
 		CONFIG.server.ipv6_user_prefix <= 128,
 		"server.ipv6_user_prefix must be at most 128"
 	);
-	assert!(
+	ensure!(
 		CONFIG.server.websocket_keepalive != Some(0),
 		"server.websocket_keepalive must be positive"
 	);
 	if let Some(push) = &CONFIG.server.stats_push {
-		push.validate().unwrap();
+		push.validate()?;
 	}
 	if let Some(probe) = &CONFIG.server.health_probe {
-		probe.validate().unwrap();
+		probe.validate()?;
 	}
 	// constructs resolver
 	RESOLVER.clear_cache();
+	Ok(())
 }
 
 impl StatsEndpoint {
@@ -643,6 +659,41 @@ impl WispConfig {
 		} else {
 			opts
 		}
+	}
+
+	/// Warns about credentials that are configured, but that clients can do without.
+	#[doc(hidden)]
+	fn warn_missing_auth(&self) {
+		for warning in self.missing_auth() {
+			warn!("{warning}");
+		}
+	}
+
+	#[doc(hidden)]
+	fn missing_auth(&self) -> Vec<&'static str> {
+		let auth = self.auth_extension.as_ref().filter(|_| self.wisp_v2);
+		let mut warnings = Vec::new();
+
+		if !self.password_extension_users.is_empty()
+			&& auth != Some(&ProtocolExtensionAuth::Password)
+		{
+			warnings.push("wisp.password_extension_users is set, but passwords are not checked: that takes wisp.wisp_v2 and wisp.auth_extension = \"password\"");
+		}
+		if !self.certificate_extension_keys.is_empty()
+			&& auth != Some(&ProtocolExtensionAuth::Certificate)
+		{
+			warnings.push("wisp.certificate_extension_keys is set, but certificates are not checked: that takes wisp.wisp_v2 and wisp.auth_extension = \"certificate\"");
+		}
+
+		let required = match auth {
+			Some(ProtocolExtensionAuth::Password) => self.password_extension_required,
+			Some(ProtocolExtensionAuth::Certificate) => self.certificate_extension_required,
+			None => false,
+		};
+		if required && self.allow_wsproxy {
+			warnings.push("wisp clients have to authenticate, but wsproxy clients can not and are let in anyway; unset wisp.allow_wsproxy to turn them away");
+		}
+		warnings
 	}
 
 	pub async fn to_opts(&self) -> anyhow::Result<(Option<WispV2Handshake>, Vec<u8>)> {
@@ -947,5 +998,51 @@ interval = 30
 		assert!(probe("http://host/", 60, 0).validate().is_err());
 
 		assert!(!Config::default().ser().unwrap().contains("health_probe"));
+	}
+
+	#[test]
+	fn passwords_are_not_serialized() {
+		let mut config = Config::default();
+		config
+			.wisp
+			.password_extension_users
+			.insert("alice".into(), "hunter2".into());
+		let ser = config.ser().unwrap();
+		assert!(ser.contains("alice"), "{ser}");
+		assert!(!ser.contains("hunter2"), "{ser}");
+	}
+
+	#[test]
+	fn missing_auth_is_noticed() {
+		let users = || HashMap::from([("alice".to_string(), "hunter2".to_string())]);
+		let count = |config: WispConfig| config.missing_auth().len();
+
+		// the defaults ask for no credentials, and have none
+		assert_eq!(count(WispConfig::default()), 0);
+		// users, but nothing that checks them
+		assert_eq!(
+			count(WispConfig {
+				password_extension_users: users(),
+				..WispConfig::default()
+			}),
+			1
+		);
+		// checked, but not for wsproxy
+		let password = |allow_wsproxy| WispConfig {
+			password_extension_users: users(),
+			auth_extension: Some(ProtocolExtensionAuth::Password),
+			allow_wsproxy,
+			..WispConfig::default()
+		};
+		assert_eq!(count(password(true)), 1);
+		assert_eq!(count(password(false)), 0);
+		// optional passwords leave everyone in by choice
+		assert_eq!(
+			count(WispConfig {
+				password_extension_required: false,
+				..password(true)
+			}),
+			0
+		);
 	}
 }

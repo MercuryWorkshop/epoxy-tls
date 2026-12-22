@@ -7,14 +7,15 @@ use futures_util::{
 	stream::{SplitSink, SplitStream},
 	Sink, SinkExt, Stream, StreamExt, TryStreamExt,
 };
-use log::debug;
+use log::trace;
 use tokio_websockets::{CloseCode, Message};
 use wisp_mux::packet::{ConnectPacket, StreamType};
 
 use crate::{
 	forward::{forward_until_kicked, ForwardEnd, Frontend},
-	quota,
+	logging, quota,
 	registry::{ClientEntry, Kick},
+	stats::format_packet,
 	transport::WsStream,
 	upstream::{self, ConnectError},
 	CONFIG,
@@ -101,7 +102,7 @@ impl Frontend for WsFrontend {
 		(Self::data(&mut self.rx), Self::sink(&mut self.tx))
 	}
 
-	async fn finish(self, end: ForwardEnd) {
+	async fn finish(self, end: &ForwardEnd) {
 		let (code, reason) = match end {
 			ForwardEnd::Failed(err) => (CloseCode::NORMAL_CLOSURE, err.to_string()),
 			ForwardEnd::Done | ForwardEnd::Closed(_) => (CloseCode::NORMAL_CLOSURE, String::new()),
@@ -146,6 +147,11 @@ pub async fn handle_wsproxy(
 ) -> anyhow::Result<()> {
 	client.attach_user(None);
 	let frontend = WsFrontend::new(ws);
+	let stream_type = if udp {
+		StreamType::Udp
+	} else {
+		StreamType::Tcp
+	};
 
 	if let Err(reason) = quota::admit(&client).await {
 		frontend.close(CloseCode::POLICY_VIOLATION, &reason).await;
@@ -153,6 +159,7 @@ pub async fn handle_wsproxy(
 	}
 
 	if udp && !CONFIG.stream.allow_wsproxy_udp {
+		logging::stream_failed(&client, stream_type, &path, &ConnectError::Blocked);
 		frontend
 			.close(CloseCode::POLICY_VIOLATION, "udp is blocked")
 			.await;
@@ -162,6 +169,7 @@ pub async fn handle_wsproxy(
 	let connect = match parse_target(&path, udp) {
 		Ok(connect) => connect,
 		Err(reason) => {
+			logging::stream_failed(&client, stream_type, &path, &ConnectError::Invalid);
 			frontend.close(CloseCode::POLICY_VIOLATION, reason).await;
 			return Ok(());
 		}
@@ -170,7 +178,7 @@ pub async fn handle_wsproxy(
 	let upstream = match upstream::connect(connect.clone()).await {
 		Ok(upstream) => upstream,
 		Err(err) => {
-			debug!("failed to connect wsproxy client {}: {err}", client.id);
+			logging::stream_failed(&client, stream_type, &format_packet(&connect), &err);
 			let (code, reason) = err.ws_close();
 			frontend.close(code, reason).await;
 			return Ok(());
@@ -178,7 +186,7 @@ pub async fn handle_wsproxy(
 	};
 
 	let handle = client.open_stream(connect, &upstream);
-	debug!(
+	trace!(
 		"new wsproxy client {} connected: (stream {}) {:?} {:?}",
 		client.id,
 		handle.id(),
@@ -186,13 +194,12 @@ pub async fn handle_wsproxy(
 		upstream.resolved
 	);
 
-	forward_until_kicked(upstream.kind, frontend, &handle).await;
-
-	debug!(
-		"wsproxy client {} disconnected (stream {})",
-		client.id,
-		handle.id()
-	);
+	let end = forward_until_kicked(upstream.kind, frontend, &handle).await;
+	// the client is this one stream, so there is nothing else to say about it
+	logging::stream_closed(&handle, &end);
+	if let ForwardEnd::Kicked(Kick::Blocked(reason)) = &end {
+		logging::client_blocked(&client, reason);
+	}
 
 	Ok(())
 }
