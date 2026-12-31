@@ -16,7 +16,10 @@ use hyper_util::client::pool::negotiate;
 use hyper_util::client::pool::singleton;
 use hyper_util::client::pool::{cache, map};
 use js_sys::Uint8Array;
-use tower::{Service, ServiceBuilder, ServiceExt, service_fn, util::MapResponseLayer};
+use tower::{
+	Service, ServiceBuilder, ServiceExt, service_fn,
+	util::{MapResponseLayer, Oneshot},
+};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -78,6 +81,40 @@ where
 			});
 			result
 		})
+	}
+}
+
+/// Clears closed connections out of a pool before asking it for one, since hyper-util's pools
+/// hand them out and the request then fails.
+#[derive(Clone)]
+struct DropClosed<P, F> {
+	pool: P,
+	drop_closed: F,
+}
+
+impl<P, F: Fn(&mut P)> DropClosed<P, F> {
+	fn new(pool: P, drop_closed: F) -> Self {
+		Self { pool, drop_closed }
+	}
+}
+
+impl<Dst, P, F> Service<Dst> for DropClosed<P, F>
+where
+	P: Service<Dst> + Clone,
+	F: Fn(&mut P),
+{
+	type Response = P::Response;
+	type Error = P::Error;
+	type Future = Oneshot<P, Dst>;
+
+	fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		Poll::Ready(Ok(()))
+	}
+
+	fn call(&mut self, dst: Dst) -> Self::Future {
+		let mut pool = self.pool.clone();
+		(self.drop_closed)(&mut pool);
+		pool.oneshot(dst)
 	}
 }
 
@@ -223,7 +260,11 @@ where
 				.layer_fn(h1::RequestTarget::new)
 				.service(x)
 		}))
-		.layer_fn(|x| cache::builder().executor(WasmExecutor).build(x))
+		.layer_fn(|x| {
+			DropClosed::new(cache::builder().executor(WasmExecutor).build::<_, Uri>(x), |pool| {
+				pool.retain(|x: &mut conn::Http1Send<_>| !x.is_closed())
+			})
+		})
 		.layer(conn::http1())
 		.service(svc)
 }
@@ -241,7 +282,11 @@ fn build_origin_service(
 	let http1 = tower_layer::layer_fn(h1_pool_layer);
 	let http2 = tower_layer::layer_fn(move |svc| {
 		ServiceBuilder::new()
-			.layer_fn(singleton::Singleton::new)
+			.layer_fn(|x| {
+				DropClosed::new(singleton::Singleton::<_, ()>::new(x), |pool| {
+					pool.retain(|x: &mut conn::Http2Send<_>| !x.is_closed())
+				})
+			})
 			.layer(conn::http2())
 			.service(svc)
 	});

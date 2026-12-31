@@ -20,6 +20,19 @@ pub(super) struct Http1Send<B>(hyper::client::conn::http1::SendRequest<B>);
 #[cfg(feature = "full")]
 pub(super) struct Http2Send<B>(hyper::client::conn::http2::SendRequest<B>);
 
+impl<B> Http1Send<B> {
+	pub fn is_closed(&self) -> bool {
+		self.0.is_closed()
+	}
+}
+
+#[cfg(feature = "full")]
+impl<B> Http2Send<B> {
+	pub fn is_closed(&self) -> bool {
+		self.0.is_closed()
+	}
+}
+
 #[cfg(feature = "full")]
 impl<B> Clone for Http2Send<B> {
 	fn clone(&self) -> Self {
