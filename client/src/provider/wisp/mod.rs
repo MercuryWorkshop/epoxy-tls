@@ -12,7 +12,10 @@ use futures::{
 use js_sys::{Array, Function};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use wisp_mux::{packet::StreamType, ClientMux, MuxOptions, WispError};
+use wisp_mux::{
+	packet::{CloseReason, StreamType},
+	ClientMux, FlowControlBehavior, MuxOptions, WispError,
+};
 
 use crate::{
 	client::ws_protocol,
@@ -152,7 +155,14 @@ impl WispProviderInner {
 			None => (None, Vec::new()),
 		};
 		let transport = WispProviderTransport(stream.read, stream.write);
-		let (mux, fut) = ClientMux::new(transport, v2, required, MuxOptions::client()).await?;
+		// A WebSocket keeps receiving, so pausing would only stop the other streams. Past 64 times the
+		// server's buffer (8192 packets, about 70 to 110 MB), the unread stream is closed with an error.
+		let opts = MuxOptions::client()
+			.with_stream_queue_multiplier(64)
+			.with_flow_enabled_behavior(FlowControlBehavior::CloseStream(
+				CloseReason::ClientUnexpected,
+			));
+		let (mux, fut) = ClientMux::new(transport, v2, required, opts).await?;
 
 		guard.generation = guard.generation.wrapping_add(1);
 		let generation = guard.generation;

@@ -58,7 +58,9 @@ impl Stream for MuxStreamRead {
 
 	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
 		let Some(chunk) = ready!(self.inner.poll_next_unpin(cx)) else {
-			return Poll::Ready(None);
+			// closed for a full queue, so the rest is missing
+			let cut = self.info.get_reason() == Some(CloseReason::ClientUnexpected);
+			return Poll::Ready(cut.then_some(Err(WispError::FlowControlExceeded)));
 		};
 
 		if self.info.flow_status == FlowControl::EnabledSendMessages {
