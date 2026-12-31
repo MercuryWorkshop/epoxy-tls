@@ -27,6 +27,16 @@ interface NormalizedWebSocketRequest {
 	protocols: string[];
 }
 
+function normalizeUrl(resource: URL | string): string {
+	let url = new URL(
+		resource,
+		globalThis.document?.baseURI ?? globalThis.location?.href
+	);
+	url.username = "";
+	url.password = "";
+	return url.href;
+}
+
 function normalizeRedirect(redirect: RequestRedirect): Redirect {
 	switch (redirect) {
 		case "follow":
@@ -35,6 +45,8 @@ function normalizeRedirect(redirect: RequestRedirect): Redirect {
 			return Redirect.Manual;
 		case "error":
 			return Redirect.Error;
+		default:
+			throw new TypeError(`Invalid redirect mode: ${redirect}`);
 	}
 }
 
@@ -249,37 +261,25 @@ function normalizeRequest(
 		throw new TypeError("Request with GET/HEAD method cannot have body");
 	}
 
-	// Response validates stream usability without requiring Request's duplex option.
-	let streamBody =
-		bodySource instanceof ReadableStream
-			? new Response(bodySource).body
-			: undefined;
-	let inputMode = input?.mode === "navigate" ? "same-origin" : input?.mode;
-	// Use the URL so an input Request's body cannot be inherited by the constructor.
-	let browserRequest = new Request(input?.url ?? resource, {
-		...options,
-		headers: input?.headers,
-		method: "POST",
-		body: streamBody ? undefined : bodySource,
-		mode: options.mode === undefined ? inputMode : options.mode,
-		cache: options.cache === undefined ? input?.cache : options.cache,
-		redirect:
-			options.redirect === undefined ? input?.redirect : options.redirect,
-		signal: options.signal === undefined ? input?.signal : options.signal,
-	});
-	let contentType = browserRequest.headers.get("content-type");
+	// Response extracts a body like Request does, without its rules for URLs, modes and streams.
+	let extracted = new Response(bodySource);
+	let contentType = extracted.headers.get("content-type");
 	if (contentType !== null && !headers.has("content-type")) {
 		headers.append("Content-Type", contentType);
 	}
 
+	let signal = options.signal === undefined ? input?.signal : options.signal;
+
 	return {
-		uri: browserRequest.url,
+		uri: normalizeUrl(input?.url ?? (resource as URL | string)),
 		method,
 		headers: headers.toTuples(),
-		redirect: normalizeRedirect(browserRequest.redirect),
-		body: streamBody ?? browserRequest.body ?? undefined,
+		redirect: normalizeRedirect(
+			options.redirect ?? input?.redirect ?? "follow"
+		),
+		body: extracted.body ?? undefined,
 		length: inferBodyLength(bodySource),
-		signal: browserRequest.signal,
+		signal: signal ?? new AbortController().signal,
 	};
 }
 
