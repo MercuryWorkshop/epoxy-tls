@@ -271,6 +271,14 @@ function normalizeRequest(
 	if (contentType !== null && !headers.has("content-type")) {
 		headers.append("Content-Type", contentType);
 	}
+	// Fetch sends a length for these methods even without a body.
+	if (
+		bodySource == null &&
+		(method === "POST" || method === "PUT") &&
+		!headers.has("content-length")
+	) {
+		headers.append("Content-Length", "0");
+	}
 
 	return {
 		uri: browserRequest.url,
