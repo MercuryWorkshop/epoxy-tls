@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures::{StreamExt, lock::Mutex};
 use http::Uri;
 use http_body::{Body, Frame, SizeHint};
-use hyper::{Request, Response, body::Incoming, rt::Executor};
+use hyper::{Request, Response, body::Incoming, client::conn::TrySendError, rt::Executor};
 #[cfg(feature = "full")]
 use hyper_util::client::pool::negotiate;
 #[cfg(feature = "full")]
@@ -203,6 +203,7 @@ type OriginKey = (Option<http::uri::Scheme>, Option<http::uri::Authority>);
 
 pub type HyperRequest = Request<EpoxyBody>;
 pub type HyperResponse = Response<Incoming>;
+type SendResult = Result<HyperResponse, TrySendError<HyperRequest>>;
 pub type HyperClient =
 	impl Service<HyperRequest, Response = HyperResponse, Error = EpoxyError> + Clone;
 
@@ -214,7 +215,7 @@ pub fn build_hyper_client(provider: StreamProviderService) -> HyperClient {
 		.build();
 	let pools = Arc::new(Mutex::new(pools));
 
-	service_fn(move |req: HyperRequest| {
+	service_fn(move |mut req: HyperRequest| {
 		let pools = pools.clone();
 		async move {
 			let uri = req.uri().clone();
@@ -223,17 +224,34 @@ pub fn build_hyper_client(provider: StreamProviderService) -> HyperClient {
 				pools.service(&uri).clone()
 			};
 
-			let client = pooled.oneshot(uri).await?;
-			client.oneshot(req).await
+			// nothing of a request that comes back was sent, so it can go again, whatever its method
+			let mut attempts = 0;
+			loop {
+				attempts += 1;
+				let mut client = pooled.clone().oneshot(uri.clone()).await?;
+				// an error tells the pool to drop the connection, and `call` still gives the request back
+				let _ = client.ready().await;
+				match client.call(req).await? {
+					Ok(res) => return Ok(res),
+					Err(mut error) => match error.take_message() {
+						Some(unsent) if attempts < 3 => {
+							req = unsent;
+							// HTTP/1 sends only the path, and has cut it down to that
+							*req.uri_mut() = uri.clone();
+						}
+						_ => return Err(error.into_error().into()),
+					},
+				}
+			}
 		}
 	})
 }
 
 type OriginServiceRet = impl Service<
 		HyperRequest,
-		Response = HyperResponse,
+		Response = SendResult,
 		Error = EpoxyError,
-		Future = impl Future<Output = Result<HyperResponse, EpoxyError>> + Send,
+		Future = impl Future<Output = Result<SendResult, EpoxyError>> + Send,
 	> + Send;
 
 fn h1_pool_layer<S>(
@@ -242,9 +260,9 @@ fn h1_pool_layer<S>(
 	Uri,
 	Response = impl Service<
 		HyperRequest,
-		Response = HyperResponse,
+		Response = SendResult,
 		Error = BoxError,
-		Future = impl Future<Output = Result<HyperResponse, BoxError>> + Send,
+		Future = impl Future<Output = Result<SendResult, BoxError>> + Send,
 	> + Send,
 	Error = BoxError,
 > + Clone
