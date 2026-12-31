@@ -6,7 +6,11 @@ use std::{
 };
 
 use http::{Request, Response, Uri};
-use hyper::{body::Incoming, client::conn, rt::Executor};
+use hyper::{
+	body::Incoming,
+	client::conn::{self, TrySendError},
+	rt::Executor,
+};
 use tower::{Service, ServiceExt, service_fn, util::BoxCloneService};
 use tower_layer::Layer;
 
@@ -107,7 +111,7 @@ where
 	B::Data: Send,
 	B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
-	type Response = Response<Incoming>;
+	type Response = Result<Response<Incoming>, TrySendError<Request<B>>>;
 	type Error = BoxError;
 	type Future = ConnFuture<Self::Response>;
 
@@ -118,8 +122,8 @@ where
 	}
 
 	fn call(&mut self, req: Request<B>) -> Self::Future {
-		let fut = self.0.send_request(req);
-		Box::pin(async move { fut.await.map_err(|err| -> BoxError { Box::new(err) }) })
+		let fut = self.0.try_send_request(req);
+		Box::pin(async move { Ok(fut.await) })
 	}
 }
 
@@ -130,7 +134,7 @@ where
 	B::Data: Send,
 	B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
-	type Response = Response<Incoming>;
+	type Response = Result<Response<Incoming>, TrySendError<Request<B>>>;
 	type Error = BoxError;
 	type Future = ConnFuture<Self::Response>;
 
@@ -141,7 +145,7 @@ where
 	}
 
 	fn call(&mut self, req: Request<B>) -> Self::Future {
-		let fut = self.0.send_request(req);
-		Box::pin(async move { fut.await.map_err(|err| -> BoxError { Box::new(err) }) })
+		let fut = self.0.try_send_request(req);
+		Box::pin(async move { Ok(fut.await) })
 	}
 }

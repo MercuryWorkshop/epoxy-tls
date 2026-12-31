@@ -1,4 +1,5 @@
 use std::{
+	cell::RefCell,
 	future::Future,
 	pin::Pin,
 	sync::Arc,
@@ -9,7 +10,7 @@ use bytes::Bytes;
 use futures::{StreamExt, lock::Mutex};
 use http::Uri;
 use http_body::{Body, Frame, SizeHint};
-use hyper::{Request, Response, body::Incoming, rt::Executor};
+use hyper::{Request, Response, body::Incoming, client::conn::TrySendError, rt::Executor};
 #[cfg(feature = "full")]
 use hyper_util::client::pool::negotiate;
 #[cfg(feature = "full")]
@@ -122,7 +123,7 @@ pub enum EpoxyBody {
 	Empty,
 	Stream {
 		current: SendWrapper<wasm_streams::readable::IntoStream<'static>>,
-		tee: web_sys::ReadableStream,
+		tee: RefCell<web_sys::ReadableStream>,
 		length: Option<u64>,
 	},
 }
@@ -132,7 +133,7 @@ impl EpoxyBody {
 
 		Self::Stream {
 			current: SendWrapper(a.into_stream()),
-			tee: b.into_raw(),
+			tee: RefCell::new(b.into_raw()),
 			length,
 		}
 	}
@@ -185,13 +186,11 @@ impl Clone for EpoxyBody {
 				tee,
 				length,
 			} => {
-				let (a, b) = wasm_streams::ReadableStream::from_raw(tee.clone()).tee();
+				// a stream can only be teed once, so the original goes on with one of the halves
+				let (a, b) = wasm_streams::ReadableStream::from_raw(tee.borrow().clone()).tee();
+				tee.replace(a.into_raw());
 
-				Self::Stream {
-					current: SendWrapper(a.into_stream()),
-					tee: b.into_raw(),
-					length: *length,
-				}
+				Self::new(b.into_raw(), *length)
 			}
 		}
 	}
@@ -203,8 +202,27 @@ type OriginKey = (Option<http::uri::Scheme>, Option<http::uri::Authority>);
 
 pub type HyperRequest = Request<EpoxyBody>;
 pub type HyperResponse = Response<Incoming>;
+type SendResult = Result<HyperResponse, TrySendError<HyperRequest>>;
 pub type HyperClient =
 	impl Service<HyperRequest, Response = HyperResponse, Error = EpoxyError> + Clone;
+
+/// Whether the site said that it never handled the request: it's above the last stream of a GOAWAY,
+/// or was refused. If the connection dies under a request the site took, that's an I/O error.
+#[cfg(feature = "full")]
+fn is_unhandled(error: &hyper::Error) -> bool {
+	use std::error::Error as _;
+
+	error
+		.source()
+		.and_then(|x| x.downcast_ref::<h2::Error>())
+		.is_some_and(|x| {
+			x.is_remote() && (x.is_go_away() || x.reason() == Some(h2::Reason::REFUSED_STREAM))
+		})
+}
+#[cfg(not(feature = "full"))]
+fn is_unhandled(_: &hyper::Error) -> bool {
+	false
+}
 
 #[define_opaque(HyperClient)]
 pub fn build_hyper_client(provider: StreamProviderService) -> HyperClient {
@@ -214,7 +232,7 @@ pub fn build_hyper_client(provider: StreamProviderService) -> HyperClient {
 		.build();
 	let pools = Arc::new(Mutex::new(pools));
 
-	service_fn(move |req: HyperRequest| {
+	service_fn(move |mut req: HyperRequest| {
 		let pools = pools.clone();
 		async move {
 			let uri = req.uri().clone();
@@ -223,17 +241,41 @@ pub fn build_hyper_client(provider: StreamProviderService) -> HyperClient {
 				pools.service(&uri).clone()
 			};
 
-			let client = pooled.oneshot(uri).await?;
-			client.oneshot(req).await
+			// what wasn't sent, or never handled by the site, can go again, whatever its method
+			let mut attempts = 0;
+			loop {
+				attempts += 1;
+				let mut client = pooled.clone().oneshot(uri.clone()).await?;
+				// an error tells the pool to drop the connection, and `call` still gives the request back
+				let _ = client.ready().await;
+				// hyper gives back what it didn't send, but not what the site refused
+				let copy = req.clone();
+				let mut error = match client.call(req).await? {
+					Ok(res) => return Ok(res),
+					Err(error) => error,
+				};
+				let again = match error.take_message() {
+					None if is_unhandled(error.error()) => Some(copy),
+					unsent => unsent,
+				};
+				match again {
+					Some(again) if attempts < 3 => {
+						req = again;
+						// HTTP/1 sends only the path, and has cut it down to that
+						*req.uri_mut() = uri.clone();
+					}
+					_ => return Err(error.into_error().into()),
+				}
+			}
 		}
 	})
 }
 
 type OriginServiceRet = impl Service<
 		HyperRequest,
-		Response = HyperResponse,
+		Response = SendResult,
 		Error = EpoxyError,
-		Future = impl Future<Output = Result<HyperResponse, EpoxyError>> + Send,
+		Future = impl Future<Output = Result<SendResult, EpoxyError>> + Send,
 	> + Send;
 
 fn h1_pool_layer<S>(
@@ -242,9 +284,9 @@ fn h1_pool_layer<S>(
 	Uri,
 	Response = impl Service<
 		HyperRequest,
-		Response = HyperResponse,
+		Response = SendResult,
 		Error = BoxError,
-		Future = impl Future<Output = Result<HyperResponse, BoxError>> + Send,
+		Future = impl Future<Output = Result<SendResult, BoxError>> + Send,
 	> + Send,
 	Error = BoxError,
 > + Clone
