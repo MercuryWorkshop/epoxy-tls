@@ -39,6 +39,9 @@ export class WebSocketStream<
 
 		ws.binaryType = "arraybuffer";
 
+		const onError = (reject: (error: Error) => void) => (cause: Event) =>
+			reject(new Error(`WebSocket connection to ${url} failed`, { cause }));
+
 		const closeWithInfo = ({
 			closeCode: code,
 			reason,
@@ -47,10 +50,11 @@ export class WebSocketStream<
 		let closePromise = this.closed = new Promise<WebSocketCloseInfo>((resolve, reject) => {
 			ws.onclose = ({ code, reason }) => {
 				resolve({ closeCode: code, reason });
-				ws.removeEventListener("error", reject);
 			};
-			ws.addEventListener("error", reject);
+			ws.addEventListener("error", onError(reject));
 		});
+		// not everyone who opens a stream cares how it closes
+		closePromise.catch(() => {});
 
 		this.opened = new Promise((resolve, reject) => {
 			ws.onopen = () => {
@@ -63,7 +67,7 @@ export class WebSocketStream<
 										? data
 										: new Uint8Array(data)) as any
 								);
-							ws.onerror = (e) => controller.error(e);
+							ws.onerror = onError((error) => controller.error(error));
 							closePromise.then(() => { try { controller.close() } catch {} }, () => {})
 						},
 						cancel: closeWithInfo,
@@ -80,9 +84,8 @@ export class WebSocketStream<
 					protocol: ws.protocol,
 					extensions: ws.extensions,
 				});
-				ws.removeEventListener("error", reject);
 			};
-			ws.addEventListener("error", reject);
+			ws.addEventListener("error", onError(reject));
 		});
 
 		if (options.signal) {

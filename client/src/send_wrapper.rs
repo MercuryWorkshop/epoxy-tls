@@ -7,6 +7,7 @@ use futures::{AsyncRead, AsyncWrite, Sink, Stream};
 use pin_project::pin_project;
 
 #[pin_project]
+#[derive(Debug)]
 pub struct SendWrapper<T>(#[pin] pub T);
 unsafe impl<T> Sync for SendWrapper<T> {}
 unsafe impl<T> Send for SendWrapper<T> {}
