@@ -1610,7 +1610,6 @@ dependencies = [
  "num_enum",
  "pin-project",
  "rustc-hash",
- "slab",
  "thiserror 2.0.18",
 ]
 

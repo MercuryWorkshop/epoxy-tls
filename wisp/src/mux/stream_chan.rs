@@ -258,10 +258,10 @@ pub struct StreamChanSend {
 	state: Arc<StreamChan>,
 	chan: flume::Sender<StreamChanEvent>,
 
-	send_waker: Option<usize>,
+	send_waker: Option<u64>,
 
 	flush_target: u64,
-	flush_waker: Option<usize>,
+	flush_waker: Option<u64>,
 
 	close_slot: Option<oneshot::Receiver<Result<(), WispError>>>,
 }
@@ -421,5 +421,54 @@ impl Sink<PayloadRef<'_>> for StreamChanSend {
 
 	fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
 		Poll::Ready(Ok(()))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::task::Wake;
+
+	use futures::SinkExt;
+
+	use super::*;
+
+	struct Woken(u32, Arc<Mutex<Vec<u32>>>);
+	impl Wake for Woken {
+		fn wake(self: Arc<Self>) {
+			self.1.lock().unwrap().push(self.0);
+		}
+	}
+
+	#[test]
+	fn longest_waiting_stream_is_woken_first() {
+		let woken = Arc::new(Mutex::new(Vec::new()));
+		let waker = |id| Waker::from(Arc::new(Woken(id, woken.clone())));
+		let (busy_waker, small_waker) = (waker(1), waker(2));
+		let mut busy_cx = Context::from_waker(&busy_waker);
+		let mut small_cx = Context::from_waker(&small_waker);
+
+		let mut recv = StreamChanRecv::new(0, 0);
+		let mut busy = recv.new_send(1);
+		let mut small = recv.new_send(2);
+		let mut empty_queue = || {
+			while recv
+				.poll_next_unpin(&mut Context::from_waker(Waker::noop()))
+				.is_ready()
+			{}
+			recv.notify_sent();
+			std::mem::take(&mut *woken.lock().unwrap())
+		};
+
+		busy.start_send_unpin(b"data".as_slice().into()).unwrap();
+		assert!(busy.poll_ready_unpin(&mut busy_cx).is_pending());
+		assert!(small.poll_ready_unpin(&mut small_cx).is_pending());
+		assert_eq!(empty_queue(), [1, 2]);
+
+		// the busy stream takes its turn and fills the queue again before the other one looks
+		assert!(busy.poll_ready_unpin(&mut busy_cx).is_ready());
+		busy.start_send_unpin(b"data".as_slice().into()).unwrap();
+		assert!(busy.poll_ready_unpin(&mut busy_cx).is_pending());
+		assert!(small.poll_ready_unpin(&mut small_cx).is_pending());
+		assert_eq!(empty_queue(), [2, 1]);
 	}
 }
