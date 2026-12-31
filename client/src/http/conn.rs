@@ -14,6 +14,10 @@ use crate::provider::HttpIo;
 
 use super::{BoxError, WasmExecutor};
 
+/// A site can choose header names that collide until `HeaderMap` panics, but only with more than
+/// 6553 of them (a fifth of its largest table).
+const MAX_HEADERS: u32 = 6500;
+
 type ConnFuture<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 
 pub(super) struct Http1Send<B>(hyper::client::conn::http1::SendRequest<B>);
@@ -55,7 +59,10 @@ where
 			Box::pin(async move {
 				let io = connector.oneshot(dst).await?;
 				let mut builder = conn::http1::Builder::new();
-				builder.http09_responses(true).preserve_header_case(true);
+				builder
+					.http09_responses(true)
+					.preserve_header_case(true)
+					.max_headers(MAX_HEADERS as usize);
 				let (tx, conn) = builder
 					.handshake(io)
 					.await
@@ -88,6 +95,9 @@ where
 				debug_assert!(io.is_negotiated_h2());
 
 				let (tx, conn) = conn::http2::Builder::new(WasmExecutor)
+					// HTTP/2 limits the size instead, and counts 32 bytes for a header besides its name
+					// and value
+					.max_header_list_size(MAX_HEADERS * 33)
 					.handshake(io)
 					.await
 					.map_err(|err| -> BoxError { Box::new(err) })?;
