@@ -214,15 +214,15 @@ const versionInfo = {
 const rustFallback = {
 	name: "rust-fallback",
 	resolveId(source) {
-		if (source === "epoxy/wbg") return "\0epoxy/wbg";
+		if (source === "epoxy/wbg") return "\0epoxy/wbg.d.ts";
 		if (source.startsWith("epoxy/"))
 			throw new Error(`${source} should not be leaking`);
 		return null;
 	},
 	load(id) {
-		if (id === "\0epoxy/wbg") {
+		if (id === "\0epoxy/wbg.d.ts") {
 			return [
-				"export default async function wbgInit() {}",
+				"export default function wbgInit(): Promise<void>;",
 				...FAKED_TYPES.map((x) => `export class ${x} {}`),
 			].join("\n");
 		}
