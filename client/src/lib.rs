@@ -2,7 +2,7 @@
 #![feature(type_alias_impl_trait)]
 
 use core::convert::Into;
-use std::{error::Error as StdError, io};
+use std::{error::Error as StdError, io, sync::Arc};
 
 use futures_rustls::rustls;
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
@@ -49,6 +49,8 @@ extern "C" {
 pub enum EpoxyError {
 	#[error("Wisp: {0}")]
 	Wisp(#[from] WispError),
+	#[error(transparent)]
+	Shared(#[from] Arc<EpoxyError>),
 	#[error("IO: {0}")]
 	IO(#[from] std::io::Error),
 	#[error("TLS: {0}")]

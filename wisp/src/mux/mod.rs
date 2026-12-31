@@ -1,7 +1,10 @@
 use std::{
 	future::{Future, poll_fn},
 	pin::{Pin, pin},
-	sync::{Arc, atomic::AtomicBool},
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 
 use futures::{
@@ -198,6 +201,11 @@ impl<M: MultiplexorImpl> Multiplexor<M> {
 			},
 			Box::pin(mux.into_future()),
 		))
+	}
+
+	/// Whether the multiplexor future has ended.
+	pub fn is_closed(&self) -> bool {
+		self.closed.load(Ordering::SeqCst)
 	}
 
 	/// Whether the connection was downgraded to Wisp v1.

@@ -6,8 +6,9 @@ use std::{
 
 use bytes::Bytes;
 use futures::{
+	future::{BoxFuture, Shared},
 	lock::{Mutex, OwnedMutexGuard},
-	Sink, SinkExt, Stream, StreamExt,
+	FutureExt, Sink, SinkExt, Stream, StreamExt,
 };
 use js_sys::{Array, Function};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
@@ -76,15 +77,13 @@ pub struct WispProviderReq {
 	pub protocol: Option<String>,
 }
 
-struct WispProviderLocked {
-	generation: usize,
-	service: BoxProviderService<WispProviderReq, WispProviderStream, EpoxyError>,
-	mux: Option<ClientMux>,
-}
+/// A connection from its first attempt on: everyone who needs it awaits the same future.
+type Connection = Shared<BoxFuture<'static, Result<Arc<Mutex<ClientMux>>, Arc<EpoxyError>>>>;
 
 type V2Func = Box<dyn Fn() -> Result<Option<JsWispV2Handshake>, EpoxyError>>;
 struct WispProviderInner {
-	locked: Arc<Mutex<WispProviderLocked>>,
+	service: BoxProviderService<WispProviderReq, WispProviderStream, EpoxyError>,
+	connection: Mutex<Option<Connection>>,
 
 	server: String,
 	v2: SendWrapper<V2Func>,
@@ -112,35 +111,61 @@ impl WispProviderInner {
 			None => Box::new(|| Ok(None)) as V2Func,
 		};
 		Self {
-			locked: Arc::new(Mutex::new(WispProviderLocked {
-				generation: 0,
-				service,
-				mux: None,
-			})),
+			service,
+			connection: Mutex::new(None),
 			server,
 			v2: SendWrapper(v2),
 		}
 	}
 
-	pub async fn replace_mux(&self) -> Result<(), EpoxyError> {
-		self.create_mux(&mut *self.locked.lock().await).await
+	pub async fn replace_mux(self: &Arc<Self>) -> Result<(), EpoxyError> {
+		let connection = self.connect();
+		connection.clone().await?;
+		*self.connection.lock().await = Some(connection);
+
+		Ok(())
 	}
 
 	pub async fn get_extensions(&self) -> Option<WispProtocolExtensions> {
-		let locked = self.locked.clone().lock_owned().await;
-		if locked.mux.is_some() {
-			Some(WispProtocolExtensions {
-				locked,
-				scope: RefScope::new(),
-			})
-		} else {
-			None
-		}
+		let connection = self.connection.lock().await.clone()?;
+		let mux = connection.await.ok()?.lock_owned().await;
+		(!mux.is_closed()).then(|| WispProtocolExtensions {
+			mux,
+			scope: RefScope::new(),
+		})
 	}
 
-	async fn create_mux(&self, guard: &mut WispProviderLocked) -> Result<(), EpoxyError> {
+	fn connect(self: &Arc<Self>) -> Connection {
+		let this = self.clone();
+		let connection = SendWrapper(async move { this.create_mux().await.map_err(Arc::new) })
+			.boxed()
+			.shared();
+		// as its own task, so it doesn't stand still when every waiting request is aborted
+		spawn_local(connection.clone().map(drop));
+
+		connection
+	}
+
+	/// The current connection, or a new one if it failed or was closed.
+	async fn connection(self: &Arc<Self>) -> Connection {
+		let mut current = self.connection.lock().await;
+		if let Some(connection) = &*current {
+			let usable = match connection.peek() {
+				Some(Ok(mux)) => !mux.lock().await.is_closed(),
+				Some(Err(_)) => false,
+				None => true,
+			};
+			if usable {
+				return connection.clone();
+			}
+		}
+
+		current.insert(self.connect()).clone()
+	}
+
+	async fn create_mux(&self) -> Result<Arc<Mutex<ClientMux>>, EpoxyError> {
 		let v2 = (self.v2.0)()?;
-		let stream = guard
+		let stream = self
 			.service
 			.call(WispProviderReq {
 				server: self.server.clone(),
@@ -154,30 +179,23 @@ impl WispProviderInner {
 		let transport = WispProviderTransport(stream.read, stream.write);
 		let (mux, fut) = ClientMux::new(transport, v2, required, MuxOptions::client()).await?;
 
-		guard.generation = guard.generation.wrapping_add(1);
-		let generation = guard.generation;
-		let mux_lock = self.locked.clone();
 		spawn_local(async move {
 			let _ = fut.await;
-			let mut locked = mux_lock.lock().await;
-			if generation == locked.generation {
-				locked.mux.take();
-			}
 		});
 
-		guard.mux.replace(mux);
-
-		Ok(())
+		Ok(Arc::new(Mutex::new(mux)))
 	}
 
-	async fn call(&self, req: ProviderServiceReq) -> Result<ProviderUnencryptedStream, EpoxyError> {
-		let mut guard = self.locked.lock().await;
-		if guard.mux.is_none() {
-			self.create_mux(&mut guard).await?;
-		}
-		let mux = guard.mux.as_mut().unwrap();
-
-		let stream = mux.new_stream(StreamType::Tcp, req.host, req.port).await?;
+	async fn call(
+		self: &Arc<Self>,
+		req: ProviderServiceReq,
+	) -> Result<ProviderUnencryptedStream, EpoxyError> {
+		let mux = self.connection().await.await?;
+		let stream = mux
+			.lock()
+			.await
+			.new_stream(StreamType::Tcp, req.host, req.port)
+			.await?;
 		let (read, write) = stream.into_async_rw().into_split();
 
 		Ok(ProviderUnencryptedStream {
@@ -189,14 +207,14 @@ impl WispProviderInner {
 
 #[wasm_bindgen]
 pub struct WispProtocolExtensions {
-	locked: OwnedMutexGuard<WispProviderLocked>,
+	mux: OwnedMutexGuard<ClientMux>,
 	scope: RefScope,
 }
 #[wasm_bindgen]
 impl WispProtocolExtensions {
 	pub fn arr(&mut self) -> WispExtensionList {
 		let arr = Array::new();
-		for ext in self.locked.mux.as_mut().unwrap().get_extensions_mut() {
+		for ext in self.mux.get_extensions_mut() {
 			arr.push(&extension_to_jsval(ext, self.scope.token()));
 		}
 		arr.unchecked_into()
