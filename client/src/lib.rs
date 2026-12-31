@@ -5,8 +5,10 @@ use core::convert::Into;
 use std::{error::Error as StdError, io};
 
 use futures_rustls::rustls;
-use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
+use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use wisp_mux::WispError;
+
+use crate::send_wrapper::SendWrapper;
 
 mod client;
 mod http;
@@ -39,10 +41,10 @@ pub(crate) type EpoxyBoxError = Box<dyn StdError + Send + Sync + 'static>;
 
 #[wasm_bindgen(inline_js = r#"
 class EpoxyError extends Error {}
-export let EpoxyError_new = (msg) => new EpoxyError(msg);
+export let EpoxyError_new = (msg, cause) => new EpoxyError(msg, cause && { cause });
 "#)]
 extern "C" {
-	fn EpoxyError_new(msg: &str) -> JsValue;
+	fn EpoxyError_new(msg: &str, cause: &JsValue) -> JsValue;
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -100,12 +102,23 @@ pub enum EpoxyError {
 
 	#[error("JS: invalid value: {0}")]
 	InvalidJsValue(String),
-	#[error("JsError({0})")]
-	JsError(String),
+	#[error("{message}")]
+	JsError {
+		message: String,
+		cause: SendWrapper<JsValue>,
+	},
 }
 impl EpoxyError {
 	pub fn js_error(val: impl Into<JsValue>) -> Self {
-		EpoxyError::JsError(jsval_debug(val))
+		let cause = val.into();
+		let message = match cause.dyn_ref::<js_sys::Error>() {
+			Some(error) => error.message().into(),
+			None => jsval_debug(&cause),
+		};
+		EpoxyError::JsError {
+			message,
+			cause: SendWrapper(cause),
+		}
 	}
 
 	pub(crate) fn from_box_error(err: EpoxyBoxError) -> Self {
@@ -156,7 +169,11 @@ impl From<EpoxyBoxError> for EpoxyError {
 
 impl From<EpoxyError> for JsValue {
 	fn from(value: EpoxyError) -> Self {
-		EpoxyError_new(&value.to_string()).into()
+		let cause = match &value {
+			EpoxyError::JsError { cause, .. } => &cause.0,
+			_ => &JsValue::UNDEFINED,
+		};
+		EpoxyError_new(&value.to_string(), cause)
 	}
 }
 
