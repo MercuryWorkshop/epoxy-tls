@@ -88,6 +88,10 @@ where
 				debug_assert!(io.is_negotiated_h2());
 
 				let (tx, conn) = conn::http2::Builder::new(WasmExecutor)
+					// a window is how much a site may send before we read it, 2 MB for each body. bodies
+					// nobody reads, like a page's paused videos, use up the connection's, and then nothing
+					// else from that site arrives. with hyper's 5 MB that takes three, with this sixteen
+					.initial_connection_window_size(16 * 2 * 1024 * 1024)
 					.handshake(io)
 					.await
 					.map_err(|err| -> BoxError { Box::new(err) })?;
