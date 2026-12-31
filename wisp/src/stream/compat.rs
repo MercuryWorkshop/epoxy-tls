@@ -67,6 +67,12 @@ impl AsyncBufRead for MuxStreamAsyncRead {
 	}
 }
 
+/// Packet type and stream id.
+const HEADER_SIZE: usize = 5;
+/// epoxy-server refuses websocket messages over 64 KB by default (`max_message_size`) and closes the
+/// connection, so a packet has to fit in that with its header.
+const MAX_DATA_SIZE: usize = 64 * 1024 - HEADER_SIZE;
+
 pub struct MuxStreamAsyncWrite {
 	inner: MuxStreamWrite,
 }
@@ -89,6 +95,7 @@ impl AsyncWrite for MuxStreamAsyncWrite {
 		buf: &[u8],
 	) -> Poll<io::Result<usize>> {
 		ready!(self.inner.poll_ready_unpin(cx)).map_err(io::Error::other)?;
+		let buf = &buf[..buf.len().min(MAX_DATA_SIZE)];
 		self.inner
 			.start_send_ref(buf.into())
 			.map_err(io::Error::other)?;
@@ -181,5 +188,61 @@ impl AsyncWrite for MuxStreamAsyncRW {
 
 	fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.project().write.poll_close(cx)
+	}
+}
+
+#[cfg(all(test, feature = "tokio-tungstenite"))]
+mod tests {
+	use futures::{AsyncWriteExt, SinkExt, StreamExt};
+	use tokio_tungstenite::{
+		WebSocketStream,
+		tungstenite::{Message, protocol::Role},
+	};
+
+	use super::HEADER_SIZE;
+	use crate::{
+		ClientMux,
+		mux::MuxOptions,
+		packet::{Packet, StreamType},
+		ws::TokioTungsteniteTransport,
+	};
+
+	#[tokio::test]
+	async fn large_write_is_split() {
+		let (a, b) = tokio::io::duplex(64 * 1024);
+		let client = TokioTungsteniteTransport::new(
+			WebSocketStream::from_raw_socket(a, Role::Client, None).await,
+		);
+		let mut server = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+
+		server
+			.send(Message::binary(Packet::new_continue(0, 128).encode()))
+			.await
+			.unwrap();
+		let (mux, fut) = ClientMux::new(client, None, Vec::new(), MuxOptions::client())
+			.await
+			.unwrap();
+		tokio::spawn(fut);
+		let stream = mux
+			.new_stream(StreamType::Tcp, "localhost".to_string(), 80)
+			.await
+			.unwrap();
+		server.next().await.unwrap().unwrap();
+
+		let data: Vec<u8> = (0..200_000u32).map(|x| x as u8).collect();
+		let sent = data.clone();
+		tokio::spawn(async move {
+			let mut write = stream.into_async_rw();
+			write.write_all(&sent).await.unwrap();
+			write.flush().await.unwrap();
+		});
+
+		let mut received = Vec::new();
+		while received.len() < data.len() {
+			let msg = server.next().await.unwrap().unwrap().into_data();
+			assert!(msg.len() <= 64 * 1024);
+			received.extend_from_slice(&msg[HEADER_SIZE..]);
+		}
+		assert_eq!(received, data);
 	}
 }
