@@ -151,7 +151,7 @@ impl ClientReqBuilder {
 		self.modify(|x| Ok(x.uri(Uri::try_from(uri)?)))
 	}
 
-	pub fn header(&mut self, key: String, val: String) -> Result<(), EpoxyError> {
+	pub fn header(&mut self, key: String, val: Vec<u8>) -> Result<(), EpoxyError> {
 		let name = HeaderName::try_from(&key)?;
 		self.case.append(name.clone(), key.into_bytes().into());
 		self.modify(|x| Ok(x.header(name, HeaderValue::try_from(val)?)))

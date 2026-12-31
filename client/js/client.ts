@@ -6,7 +6,13 @@ import {
 	Redirect,
 } from "epoxy/wbg";
 import { SocketProvider } from "./provider";
-import { decode, encode, EpoxyResponse, EpoxyRawHeaders } from "./util";
+import {
+	decodeHeaderValue,
+	encode,
+	encodeHeaderValue,
+	EpoxyResponse,
+	EpoxyRawHeaders,
+} from "./util";
 
 /* FULL.START */
 import { EpoxyWS, EpoxyWebSocketOptions } from "./websocket"; /* FULL.END */
@@ -154,7 +160,7 @@ function decodeRawHeaders(
 	let headers = new Headers();
 
 	for (let [name, rawValue] of rawRawHeaders) {
-		let value = decode(rawValue);
+		let value = decodeHeaderValue(rawValue);
 		headers.append(name, value);
 
 		if (rawHeaders[name] === undefined) {
@@ -318,7 +324,7 @@ export class EpoxyClient {
 		request.method(normalized.method);
 
 		for (let [header, value] of normalized.headers) {
-			request.header(header, value);
+			request.header(header, encodeHeaderValue(value));
 		}
 
 		let ret = await this.client.request(
@@ -372,7 +378,7 @@ export class EpoxyClient {
 		request.uri(normalized.uri);
 		request.method("GET");
 		for (let [header, value] of normalized.headers) {
-			request.header(header, value);
+			request.header(header, encodeHeaderValue(value));
 		}
 
 		let ret = await this.client.upgrade_ws(request, normalized.protocols);
