@@ -1,6 +1,7 @@
-use std::task::{Context, Waker};
-
-use slab::Slab;
+use std::{
+	collections::BTreeMap,
+	task::{Context, Waker},
+};
 
 pub(crate) enum Waiter {
 	Sleeping(Waker),
@@ -27,37 +28,45 @@ impl Waiter {
 	}
 }
 
+/// Wakes in the order the waiters were added, so that whoever waited longest goes first.
 pub struct WaiterList {
-	inner: Slab<Waiter>,
+	inner: BTreeMap<u64, Waiter>,
+	next_key: u64,
 }
 
 impl WaiterList {
 	pub fn new() -> Self {
-		Self { inner: Slab::new() }
+		Self {
+			inner: BTreeMap::new(),
+			next_key: 0,
+		}
 	}
 
-	pub fn add(&mut self, cx: &mut Context<'_>) -> usize {
-		self.inner.insert(Waiter::new(cx))
+	pub fn add(&mut self, cx: &mut Context<'_>) -> u64 {
+		let key = self.next_key;
+		self.next_key += 1;
+		self.inner.insert(key, Waiter::new(cx));
+		key
 	}
 
-	pub fn update(&mut self, key: usize, cx: &mut Context<'_>) {
+	pub fn update(&mut self, key: u64, cx: &mut Context<'_>) {
 		self.inner
-			.get_mut(key)
+			.get_mut(&key)
 			.expect("task should never have invalid key")
 			.register(cx);
 	}
 
-	pub fn remove(&mut self, key: usize) {
-		self.inner.remove(key);
+	pub fn remove(&mut self, key: u64) {
+		self.inner.remove(&key);
 	}
 
-	pub fn take_and_remove(&mut self, key: &mut Option<usize>) {
+	pub fn take_and_remove(&mut self, key: &mut Option<u64>) {
 		if let Some(key) = key.take() {
 			self.remove(key);
 		}
 	}
 
 	pub fn take_all(&mut self) -> Vec<Waker> {
-		self.inner.iter_mut().filter_map(|x| x.1.take()).collect()
+		self.inner.values_mut().filter_map(Waiter::take).collect()
 	}
 }
