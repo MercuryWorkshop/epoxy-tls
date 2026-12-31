@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 hyper = { git = "https://github.com/r58Playz/hyper", features = ["client", "http1"] } # fork rebased onto v1.10.1 so the patch outranks crates.io; re-rebase when hyper releases
+h2 = { version = "0.4", optional = true }
 hyper-util = { git = "https://github.com/r58Playz/hyper-util", branch = "tokio-client", features = ["client-pool"] }
 futures = { version = "0.3.31", default-features = false, features = ["std", "async-await"] }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
@@ -42,7 +43,7 @@ base64 = "0.22.1"
 [features]
 default = ["extended"]
 minimal = []
-full = ["minimal", "hyper/http2", "dep:fastwebsockets"]
+full = ["minimal", "hyper/http2", "dep:h2", "dep:fastwebsockets"]
 extended = ["full"]
 debug = []
 
