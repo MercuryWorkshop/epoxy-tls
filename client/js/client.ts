@@ -258,7 +258,6 @@ function normalizeRequest(
 	// Use the URL so an input Request's body cannot be inherited by the constructor.
 	let browserRequest = new Request(input?.url ?? resource, {
 		...options,
-		headers: input?.headers,
 		method: "POST",
 		body: streamBody ? undefined : bodySource,
 		mode: options.mode === undefined ? inputMode : options.mode,
