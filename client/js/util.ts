@@ -1,8 +1,11 @@
-let decoder = new TextDecoder();
 let encoder = new TextEncoder();
 
-export function decode(buf: Uint8Array): string {
-	return decoder.decode(buf);
+// header values are bytes, and JS has them as strings with one code unit for each byte
+export function decodeHeaderValue(buf: Uint8Array): string {
+	return Array.from(buf, (x) => String.fromCharCode(x)).join("");
+}
+export function encodeHeaderValue(val: string): Uint8Array {
+	return Uint8Array.from(val, (x) => x.charCodeAt(0));
 }
 
 export function encode(buf: string): Uint8Array {
