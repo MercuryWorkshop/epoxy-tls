@@ -346,7 +346,9 @@ export class EpoxyClient {
 			method === "HEAD" ||
 			method === "CONNECT"
 				? null
-				: ret.body();
+				: ret.body().pipeThrough(new TransformStream(), {
+						signal: normalized.signal,
+					});
 
 		let { headers, rawHeaders } = decodeRawHeaders(rawRawHeaders);
 
