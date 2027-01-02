@@ -437,7 +437,7 @@ dependencies = [
 [[package]]
 name = "h2"
 version = "0.4.14"
-source = "git+https://github.com/r58Playz/h2-wasm#e08a74100fc7648f29aca3dd5fbf5210196f3d01"
+source = "git+https://github.com/r58Playz/h2-wasm#f4a09e85fa5c467989fc04ee2d6df4791d20fef6"
 dependencies = [
  "atomic-waker",
  "bytes",
